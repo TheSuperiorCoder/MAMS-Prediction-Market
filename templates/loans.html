@@ -173,12 +173,12 @@
                 <td class="num" data-label="Worth">Ⓜ{{ p.value|money }}</td>
                 <td><div class="row-actions">
                   <form method="post" action="{{ url_for('loan_collect', lid=l.id) }}" data-confirm="Sell {{ p.shares|money }} of {{ l.borrower }}'s shares of “{{ p.label }}” now for about Ⓜ{{ p.value|money }}?">
-                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="outcome_id" value="{{ p.outcome_id }}"><input type="hidden" name="mode" value="sell">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="outcome_id" value="{{ p.outcome_id }}"><input type="hidden" name="side" value="{{ p.side }}"><input type="hidden" name="mode" value="sell">
                     <button class="btn btn-small">Force sell</button>
                   </form>
                   {% if p.can_take %}
                   <form method="post" action="{{ url_for('loan_collect', lid=l.id) }}" data-confirm="Take over {{ p.shares|money }} shares of “{{ p.label }}” worth Ⓜ{{ p.value|money }}? That comes off what {{ l.borrower }} owes you.">
-                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="outcome_id" value="{{ p.outcome_id }}"><input type="hidden" name="mode" value="take">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="outcome_id" value="{{ p.outcome_id }}"><input type="hidden" name="side" value="{{ p.side }}"><input type="hidden" name="mode" value="take">
                     <button class="btn btn-small btn-ghost">Take over</button>
                   </form>
                   {% endif %}

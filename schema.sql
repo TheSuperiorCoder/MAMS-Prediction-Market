@@ -56,9 +56,10 @@ CREATE TABLE IF NOT EXISTS outcomes (
 CREATE TABLE IF NOT EXISTS positions (
     user_id    INTEGER NOT NULL REFERENCES users(id),
     outcome_id INTEGER NOT NULL REFERENCES outcomes(id),
+    side       TEXT NOT NULL DEFAULT 'for',     -- for | against
     shares     REAL NOT NULL DEFAULT 0,
     cost       REAL NOT NULL DEFAULT 0,
-    PRIMARY KEY (user_id, outcome_id)
+    PRIMARY KEY (user_id, outcome_id, side)
 );
 
 -- shares > 0 for a buy, < 0 for a sell. amount = coins spent (negative when received).
@@ -67,6 +68,7 @@ CREATE TABLE IF NOT EXISTS trades (
     user_id    INTEGER NOT NULL REFERENCES users(id),
     market_id  INTEGER NOT NULL REFERENCES markets(id),
     outcome_id INTEGER NOT NULL REFERENCES outcomes(id),
+    side       TEXT NOT NULL DEFAULT 'for',     -- for | against
     shares     REAL NOT NULL,
     amount     REAL NOT NULL,
     created_at TEXT NOT NULL
@@ -363,6 +365,7 @@ CREATE TABLE IF NOT EXISTS limit_orders (
     user_id     INTEGER NOT NULL REFERENCES users(id),
     market_id   INTEGER NOT NULL REFERENCES markets(id),
     outcome_id  INTEGER NOT NULL REFERENCES outcomes(id),
+    side        TEXT NOT NULL DEFAULT 'for',    -- for | against
     action      TEXT NOT NULL,                  -- buy | sell
     limit_price REAL NOT NULL,                  -- target probability (0.01..0.99)
     amount      REAL NOT NULL,                  -- original coins (buy) or shares (sell)

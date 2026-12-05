@@ -29,7 +29,7 @@
       <tr>
         <td data-label="Market"><a href="{{ url_for('market', mid=i.r.market_id) }}">{{ i.r.question }}</a>
           {% if i.b.state == 'closed' %}<span class="status status-closed">awaiting result</span>{% elif i.b.state == 'proposed' %}<span class="status status-pending">result proposed</span>{% elif i.b.state == 'disputed' %}<span class="status status-rejected">disputed</span>{% endif %}</td>
-        <td data-label="Outcome">{{ i.r.label }} <span class="muted small">{{ i.price|pct }}</span></td>
+        <td data-label="Outcome">{{ i.display_label }} <span class="muted small">{{ i.price|pct }}</span></td>
         <td class="num" data-label="Shares">{{ i.r.shares|money }}</td>
         <td class="num" data-label="Spent">Ⓜ{{ i.r.cost|money }}</td>
         <td class="num" data-label="Sell value">Ⓜ{{ i.value|money }}</td>
@@ -105,12 +105,12 @@
     {% for i in settled %}
       <tr>
         <td data-label="Market"><a href="{{ url_for('market', mid=i.r.market_id) }}">{{ i.r.question }}</a></td>
-        <td data-label="Your pick">{{ i.r.label }}</td>
+        <td data-label="Your pick">{{ i.display_label }}</td>
         <td class="num" data-label="Shares">{{ i.r.shares|money }}</td>
         <td class="num" data-label="Spent">Ⓜ{{ i.r.cost|money }}</td>
         <td class="num" data-label="Result">
           {% if i.b.state == 'cancelled' %}<span class="muted">{% if i.refund > 0 %}Refunded Ⓜ{{ i.refund|money }}{% else %}Cancelled{% endif %}</span>
-          {% elif i.price > 0 %}<span class="up">Won Ⓜ{{ i.value|money }}</span>
+          {% elif i.won %}<span class="up">Won Ⓜ{{ i.value|money }}</span>
             {% if i.bonus %}<div class="muted small">incl. Ⓜ{{ i.bonus|money }} pot bonus</div>{% endif %}
           {% else %}<span class="down">Lost</span>{% endif %}
         </td>
@@ -152,7 +152,7 @@
     {% for t in trades %}
       <tr>
         <td><span class="kind kind-{{ 'buy' if t.shares > 0 else 'sell' }}">{% if t.via == 'loan' %}{{ 'Took over' if t.shares > 0 else 'Handed over (loan)' }}{% elif t.via == 'limit' %}{{ 'Limit buy' if t.shares > 0 else 'Limit sell' }}{% else %}{{ 'Bought' if t.shares > 0 else 'Sold' }}{% endif %}</span>
-          {{ t.shares|abs|money }} × {{ t.label }} — <a href="{{ url_for('market', mid=t.market_id) }}">{{ t.question }}</a></td>
+          {{ t.shares|abs|money }} × {% if t.side == 'against' %}Against {% endif %}{{ t.label }} — <a href="{{ url_for('market', mid=t.market_id) }}">{{ t.question }}</a></td>
         <td class="num">{{ '−' if t.amount > 0 else '+' }}Ⓜ{{ t.amount|abs|money }}</td>
         <td class="num muted small">{{ t.created_at|ago }}</td>
       </tr>

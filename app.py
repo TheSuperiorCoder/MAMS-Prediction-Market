@@ -336,7 +336,8 @@ NEW_COLUMNS = {
                   ("stake_label", "TEXT NOT NULL DEFAULT ''"),
                   ("stock_ticker", "TEXT"), ("stock_date", "TEXT")],
     # via: 'loan' marks shares handed from a borrower to their lender to pay off an overdue loan
-    "trades": [("via", "TEXT")],
+    "trades": [("via", "TEXT"), ("side", "TEXT NOT NULL DEFAULT 'for'")],
+    "limit_orders": [("side", "TEXT NOT NULL DEFAULT 'for'")],
     # min_score: an offer only borrowers with at least this credit score may take
     "loans": [("min_score", "INTEGER"),
               # late_at: when the first late fee was added; penalty: all late fees so far; late_fees: how many
@@ -365,6 +366,20 @@ def migrate(db):
         db.execute("DROP TABLE clarifications")
         db.execute("ALTER TABLE clarifications_new RENAME TO clarifications")
         db.execute("CREATE INDEX IF NOT EXISTS idx_clarifications_market ON clarifications(market_id)")
+        db.execute("COMMIT")
+    # positions used to have PRIMARY KEY (user_id, outcome_id); add `side` ('for' | 'against') to support
+    # betting against an outcome in multiple-choice markets.
+    pcols = {r["name"] for r in db.execute("PRAGMA table_info(positions)")}
+    if pcols and "side" not in pcols:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE TABLE positions_new (user_id INTEGER NOT NULL REFERENCES users(id), "
+                   "outcome_id INTEGER NOT NULL REFERENCES outcomes(id), "
+                   "side TEXT NOT NULL DEFAULT 'for', shares REAL NOT NULL DEFAULT 0, "
+                   "cost REAL NOT NULL DEFAULT 0, PRIMARY KEY (user_id, outcome_id, side))")
+        db.execute("INSERT INTO positions_new (user_id, outcome_id, side, shares, cost) "
+                   "SELECT user_id, outcome_id, 'for', shares, cost FROM positions")
+        db.execute("DROP TABLE positions")
+        db.execute("ALTER TABLE positions_new RENAME TO positions")
         db.execute("COMMIT")
     # offers made under the older credit system kept their minimum score in min_credit
     if "min_credit" in {r["name"] for r in db.execute("PRAGMA table_info(loans)")}:
@@ -1154,12 +1169,19 @@ def open_book_values(db):
     for m in open_rows:
         outs = outs_by_mid[m["id"]]
         markets[m["id"]] = (m["b"], [o["shares"] for o in outs], {o["id"]: i for i, o in enumerate(outs)})
-    holdings = {}  # (user_id, market_id) -> share vector
-    for p in db.execute("SELECT p.user_id, p.outcome_id, p.shares, o.market_id FROM positions p "
+    holdings = {}  # (user_id, market_id) -> effective share vector (for_j + sum_{k!=j} against_k)
+    for p in db.execute("SELECT p.user_id, p.outcome_id, p.side, p.shares, o.market_id FROM positions p "
                         "JOIN outcomes o ON o.id = p.outcome_id WHERE p.shares > 0"):
         if p["market_id"] in markets:
             b, q, index = markets[p["market_id"]]
-            holdings.setdefault((p["user_id"], p["market_id"]), [0.0] * len(q))[index[p["outcome_id"]]] = p["shares"]
+            vec = holdings.setdefault((p["user_id"], p["market_id"]), [0.0] * len(q))
+            pos_idx = index[p["outcome_id"]]
+            if p["side"] == "against":
+                for k in range(len(q)):
+                    if k != pos_idx:
+                        vec[k] += p["shares"]
+            else:
+                vec[pos_idx] += p["shares"]
     result = {}
     for (uid, mid), h in holdings.items():
         b, q, _ = markets[mid]
@@ -1276,9 +1298,15 @@ def leftover_and_weights(db, market_id, outcome_id, extra=None):
     pot = db.execute("SELECT COALESCE(SUM(amount), 0) FROM trades WHERE market_id = ?", (market_id,)).fetchone()[0]
     outcome_ids = [o["id"] for o in get_outcomes(db, market_id)]
     held = {}
-    for p in db.execute("SELECT p.user_id, p.outcome_id, p.shares FROM positions p JOIN outcomes o "
+    for p in db.execute("SELECT p.user_id, p.outcome_id, p.side, p.shares FROM positions p JOIN outcomes o "
                         "ON o.id = p.outcome_id WHERE o.market_id = ?", (market_id,)):
-        held.setdefault(p["user_id"], {})[p["outcome_id"]] = p["shares"]
+        mine = held.setdefault(p["user_id"], {})
+        if p["side"] == "against":
+            for oid in outcome_ids:
+                if oid != p["outcome_id"]:
+                    mine[oid] = mine.get(oid, 0.0) + p["shares"]
+        else:
+            mine[p["outcome_id"]] = mine.get(p["outcome_id"], 0.0) + p["shares"]
     if extra:
         who, bought, shares, money = extra
         mine = held.setdefault(who, {})
@@ -1327,9 +1355,16 @@ def refund_user_in_market(db, user_id, market_id, reason="Refund"):
         return 0.0
     net = db.execute("SELECT COALESCE(SUM(amount), 0) FROM trades WHERE user_id = ? AND market_id = ?",
                      (user_id, market_id)).fetchone()[0]
-    for p in db.execute("SELECT p.outcome_id, p.shares FROM positions p JOIN outcomes o ON o.id = p.outcome_id "
+    outs = get_outcomes(db, market_id)
+    out_ids = [o["id"] for o in outs]
+    for p in db.execute("SELECT p.outcome_id, p.side, p.shares FROM positions p JOIN outcomes o ON o.id = p.outcome_id "
                         "WHERE p.user_id = ? AND o.market_id = ?", (user_id, market_id)).fetchall():
-        db.execute("UPDATE outcomes SET shares = ROUND(shares - ?, 2) WHERE id = ?", (p["shares"], p["outcome_id"]))
+        if p["side"] == "against":
+            for oid in out_ids:
+                if oid != p["outcome_id"]:
+                    db.execute("UPDATE outcomes SET shares = ROUND(shares - ?, 2) WHERE id = ?", (p["shares"], oid))
+        else:
+            db.execute("UPDATE outcomes SET shares = ROUND(shares - ?, 2) WHERE id = ?", (p["shares"], p["outcome_id"]))
     db.execute("DELETE FROM positions WHERE user_id = ? AND outcome_id IN "
                "(SELECT id FROM outcomes WHERE market_id = ?)", (user_id, market_id))
     db.execute("DELETE FROM trades WHERE user_id = ? AND market_id = ?", (user_id, market_id))
@@ -1358,21 +1393,24 @@ def cancel_trade(db, trade_id, reason="Refund"):
             raise TradeError("Only trades in unresolved markets can be cancelled.")
         if t["shares"] <= 0 or t["via"]:
             raise TradeError("Only share purchases can be cancelled.")
-        pos = db.execute("SELECT * FROM positions WHERE user_id = ? AND outcome_id = ?",
-                         (t["user_id"], t["outcome_id"])).fetchone()
+        side = (t["side"] if "side" in t.keys() else None) or "for"
+        pos = db.execute("SELECT * FROM positions WHERE user_id = ? AND outcome_id = ? AND side = ?",
+                         (t["user_id"], t["outcome_id"], side)).fetchone()
         held = pos["shares"] if pos else 0.0
         if held < t["shares"] - 1e-6:
             raise TradeError(f"They've since sold some of these shares (they hold {held:,.2f} of "
                              f"{t['shares']:,.2f}). Refund all their bets in this market instead.")
         shares = min(t["shares"], held)
         refund = cents(max(t["amount"], 0.0))
-        set_position(db, t["user_id"], t["outcome_id"], held - shares, max(pos["cost"] - refund, 0.0))
-        db.execute("UPDATE outcomes SET shares = ROUND(shares - ?, 2) WHERE id = ?", (shares, t["outcome_id"]))
+        set_position(db, t["user_id"], t["outcome_id"], held - shares, max(pos["cost"] - refund, 0.0), side=side)
+        outs = get_outcomes(db, m["id"])
+        idx = [o["id"] for o in outs].index(t["outcome_id"])
+        apply_outcome_delta(db, outs, idx, side, -lmsr.to_centi_shares(shares))
         db.execute("DELETE FROM trades WHERE id = ?", (trade_id,))
         if refund > 0:
             db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (refund, t["user_id"]))
         log_activity(db, t["user_id"], "refund", refund, m,
-                     f"{reason}: your purchase of {shares:,.2f} shares of “{t['label']}” was cancelled")
+                     f"{reason}: your purchase of {shares:,.2f} shares of “{side_label(t['label'], side)}” was cancelled")
         if not db.execute("SELECT 1 FROM trades WHERE user_id = ? AND market_id = ? LIMIT 1",
                           (t["user_id"], m["id"])).fetchone():
             refund_entry_fees(db, m["id"], t["user_id"], f"{reason}: entry fee returned")
@@ -1433,26 +1471,71 @@ def late_fee(shares, avg_price, t, buy=True):
     return cents(fee)
 
 
-def check_trade(m, outs, idx, action, value, balance=None, held=None, fee=0.0):
-    """Validate a trade and price it. Returns (shares, coins, late): shares bought/sold, coins spent/received
+VALID_SIDES = ("for", "against")
+
+
+def normalize_side(raw):
+    s = (raw or "for").strip().lower()
+    return s if s in VALID_SIDES else None
+
+
+def opposite_side(side):
+    return "against" if side == "for" else "for"
+
+
+def is_multi_market(m, outs):
+    return not (is_binary([o["label"] for o in outs]) or m["ou_line"] is not None)
+
+
+def side_label(label, side):
+    return f"Against {label}" if side == "against" else label
+
+
+def q_after_delta(q_centi, idx, side, delta_centi):
+    if side == "against":
+        return [v + delta_centi if k != idx else v for k, v in enumerate(q_centi)]
+    out = list(q_centi)
+    out[idx] += delta_centi
+    return out
+
+
+def apply_outcome_delta(db, outs, idx, side, delta_centi):
+    """Apply a centi-share delta to outcomes in the DB (one outcome for 'for', all other outcomes for 'against')."""
+    if side == "against":
+        for k, o in enumerate(outs):
+            if k != idx:
+                db.execute("UPDATE outcomes SET shares = ? WHERE id = ?",
+                           (lmsr.from_centi_shares(lmsr.to_centi_shares(o["shares"]) + delta_centi), o["id"]))
+    else:
+        o = outs[idx]
+        db.execute("UPDATE outcomes SET shares = ? WHERE id = ?",
+                   (lmsr.from_centi_shares(lmsr.to_centi_shares(o["shares"]) + delta_centi), o["id"]))
+
+
+def check_trade(m, outs, idx, action, value, balance=None, held=None, fee=0.0, side="for"):
+    """Validate a single-leg trade and price it. Returns (shares, coins, late): shares bought/sold, coins spent/received
     before fees, and the late-trading fee. Raises TradeError with a user-facing message. balance/held may be None
-    to skip those checks (used for logged-out quotes). Shared by execute_trade and the /api/quote preview so they
-    always agree. `fee` is the entry fee owed on this buy, if any.
+    to skip those checks (used for logged-out quotes). `fee` is the entry fee owed on this buy, if any.
 
     Priced in whole cents and hundredths of a share, rounding against the trader (bought shares floored, buy cost
     rounded up, sale proceeds floored) so buying and selling back can never mint coins."""
     # Huge amounts (1e308) overflow to infinity once scaled to cents and can't be priced; nobody holds that much.
+    if side not in VALID_SIDES:
+        raise TradeError("Unknown side.")
+    if side == "against" and not is_multi_market(m, outs):
+        raise TradeError("Betting against an outcome is only available on multiple-choice markets.")
     if not math.isfinite(value) or value > MAX_TRADE_VALUE:
         raise TradeError(f"Enter an amount up to {MAX_TRADE_VALUE:,.0f}.")
     q_centi = [lmsr.to_centi_shares(o["shares"]) for o in outs]
-    label = outs[idx]["label"]
+    label = side_label(outs[idx]["label"], side)
     t = late_multiplier(m)
     if action == "buy":
         spend_cents = lmsr.to_cents(value)
         if spend_cents < lmsr.to_cents(MIN_BET):
             raise TradeError(f"Minimum bet is Ⓜ{MIN_BET:.0f}.")
         try:
-            shares_centi, cost_cents = lmsr.quote_buy_cents(q_centi, m["b"], idx, spend_cents)
+            quote_fn = lmsr.quote_buy_against_cents if side == "against" else lmsr.quote_buy_cents
+            shares_centi, cost_cents = quote_fn(q_centi, m["b"], idx, spend_cents)
         except ValueError as e:
             raise TradeError(str(e))
         shares = lmsr.from_centi_shares(shares_centi)
@@ -1478,9 +1561,12 @@ def check_trade(m, outs, idx, action, value, balance=None, held=None, fee=0.0):
             raise TradeError("Enter a number of shares to sell.")
         if held is not None and sell_centi > lmsr.to_centi_shares(held):
             raise TradeError(f"You only own {held:.2f} shares of “{label}”.")
-        if sell_centi > q_centi[idx]:
+        avail_centi = (min(q_centi[k] for k in range(len(q_centi)) if k != idx)
+                       if side == "against" else q_centi[idx])
+        if sell_centi > avail_centi:
             raise TradeError("Cannot sell more shares than are outstanding in the market.")
-        proceeds_cents = lmsr.quote_sell_cents(q_centi, m["b"], idx, sell_centi)
+        quote_fn = lmsr.quote_sell_against_cents if side == "against" else lmsr.quote_sell_cents
+        proceeds_cents = quote_fn(q_centi, m["b"], idx, sell_centi)
         if proceeds_cents < 1:
             raise TradeError("That's worth less than Ⓜ0.01. Sell more shares at once.")
         shares = lmsr.from_centi_shares(sell_centi)
@@ -1489,20 +1575,115 @@ def check_trade(m, outs, idx, action, value, balance=None, held=None, fee=0.0):
     raise TradeError("Unknown action.")
 
 
-def set_position(db, user_id, outcome_id, shares, cost):
-    """Store a user's holding of one outcome (removing it when nothing is left). Call inside a transaction."""
+def plan_trade(m, outs, idx, action, value, side="for", balance=None, held=None, opp_held=0.0, fee=0.0):
+    """Validate and price a trade, including automatic sell-opposite-first unwinding on buys in multiple-choice markets.
+    Returns a dict with keys: sell_leg (or None), buy_leg (or None), q_centi (after all legs), new_price (for `side`)."""
+    if side not in VALID_SIDES:
+        raise TradeError("Unknown side.")
+    if side == "against" and not is_multi_market(m, outs):
+        raise TradeError("Betting against an outcome is only available on multiple-choice markets.")
+    if not math.isfinite(value) or value > MAX_TRADE_VALUE:
+        raise TradeError(f"Enter an amount up to {MAX_TRADE_VALUE:,.0f}.")
+    q_centi = [lmsr.to_centi_shares(o["shares"]) for o in outs]
+    t = late_multiplier(m)
+
+    if action == "sell":
+        shares, coins, late = check_trade(m, outs, idx, "sell", value, balance, held, 0.0, side=side)
+        sc = lmsr.to_centi_shares(shares)
+        new_q = q_after_delta(q_centi, idx, side, -sc)
+        p = lmsr.prices([x / lmsr.SHARES_SCALE for x in new_q], m["b"])[idx]
+        return {
+            "sell_leg": {"side": side, "shares": shares, "shares_centi": sc, "coins": coins, "late": late},
+            "buy_leg": None,
+            "q_centi": new_q,
+            "new_price": (1.0 - p) if side == "against" else p,
+        }
+
+    if action != "buy":
+        raise TradeError("Unknown action.")
+
+    spend_cents = lmsr.to_cents(value)
+    if spend_cents < lmsr.to_cents(MIN_BET):
+        raise TradeError(f"Minimum bet is Ⓜ{MIN_BET:.0f}.")
+
+    sell_leg = None
+    remaining_cents = spend_cents
+    avail_bal_cents = lmsr.to_cents(balance) if balance is not None else None
+    opp_centi = lmsr.to_centi_shares(opp_held or 0.0)
+    if is_multi_market(m, outs) and opp_centi > 0:
+        opp_side = opposite_side(side)
+        sell_sc, sell_coins_c = lmsr.sell_shares_for_proceeds_centi(
+            q_centi, m["b"], idx, opp_centi, spend_cents, against=(opp_side == "against")
+        )
+        if sell_sc > 0 and sell_coins_c >= 1:
+            sell_shares = lmsr.from_centi_shares(sell_sc)
+            sell_coins = lmsr.from_cents(sell_coins_c)
+            sell_late = min(late_fee(sell_shares, sell_coins / sell_shares, t, buy=False), sell_coins)
+            sell_leg = {"side": opp_side, "shares": sell_shares, "shares_centi": sell_sc,
+                        "coins": sell_coins, "late": sell_late}
+            q_centi = q_after_delta(q_centi, idx, opp_side, -sell_sc)
+            remaining_cents = max(0, spend_cents - sell_coins_c)
+            if avail_bal_cents is not None:
+                avail_bal_cents += sell_coins_c - lmsr.to_cents(sell_late)
+
+    buy_leg = None
+    if remaining_cents > 0:
+        quote_fn = lmsr.quote_buy_against_cents if side == "against" else lmsr.quote_buy_cents
+        try:
+            buy_sc, buy_cost_c = quote_fn(q_centi, m["b"], idx, remaining_cents)
+        except ValueError as e:
+            if sell_leg is None:
+                raise TradeError(str(e))
+            buy_sc = buy_cost_c = 0
+        if buy_sc > 0 and buy_cost_c > 0:
+            buy_shares = lmsr.from_centi_shares(buy_sc)
+            buy_coins = lmsr.from_cents(buy_cost_c)
+            buy_late = late_fee(buy_shares, buy_coins / buy_shares, t, buy=True)
+            eff_fee = fee if sell_leg is None else 0.0
+            if avail_bal_cents is not None and buy_cost_c + lmsr.to_cents(eff_fee) + lmsr.to_cents(buy_late) > avail_bal_cents:
+                avail_coins = lmsr.from_cents(avail_bal_cents)
+                extras = [f"Ⓜ{buy_coins:,.2f} bet"]
+                if eff_fee:
+                    extras.append(f"Ⓜ{eff_fee:,.0f} entry fee")
+                if buy_late:
+                    extras.append(f"Ⓜ{buy_late:,.2f} late trading fee")
+                if len(extras) > 1:
+                    raise TradeError(f"You need Ⓜ{buy_coins + eff_fee + buy_late:,.2f} ({' + '.join(extras)}) "
+                                     f"but have Ⓜ{avail_coins:,.2f}.")
+                raise TradeError(f"You don't have enough for that bet. Your balance is Ⓜ{avail_coins:,.2f}.")
+            buy_leg = {"side": side, "shares": buy_shares, "shares_centi": buy_sc,
+                       "coins": buy_coins, "late": buy_late, "fee": eff_fee}
+            q_centi = q_after_delta(q_centi, idx, side, buy_sc)
+
+    if sell_leg is None and buy_leg is None:
+        raise TradeError("Spend amount is too small to purchase shares.")
+
+    p = lmsr.prices([x / lmsr.SHARES_SCALE for x in q_centi], m["b"])[idx]
+    return {
+        "sell_leg": sell_leg,
+        "buy_leg": buy_leg,
+        "q_centi": q_centi,
+        "new_price": (1.0 - p) if side == "against" else p,
+    }
+
+
+def set_position(db, user_id, outcome_id, shares, cost, side="for"):
+    """Store a user's holding of one outcome/side (removing it when nothing is left). Call inside a transaction."""
     if lmsr.to_centi_shares(shares) <= 0:
-        db.execute("DELETE FROM positions WHERE user_id = ? AND outcome_id = ?", (user_id, outcome_id))
+        db.execute("DELETE FROM positions WHERE user_id = ? AND outcome_id = ? AND side = ?",
+                   (user_id, outcome_id, side))
     else:
-        db.execute("INSERT INTO positions (user_id, outcome_id, shares, cost) VALUES (?, ?, ?, ?) "
-                   "ON CONFLICT(user_id, outcome_id) DO UPDATE SET shares = excluded.shares, cost = excluded.cost",
-                   (user_id, outcome_id, lmsr.from_centi_shares(lmsr.to_centi_shares(shares)), cents(cost)))
+        db.execute("INSERT INTO positions (user_id, outcome_id, side, shares, cost) VALUES (?, ?, ?, ?, ?) "
+                   "ON CONFLICT(user_id, outcome_id, side) DO UPDATE SET shares = excluded.shares, cost = excluded.cost",
+                   (user_id, outcome_id, side, lmsr.from_centi_shares(lmsr.to_centi_shares(shares)), cents(cost)))
 
 
-def execute_trade(db, user_id, market_id, outcome_id, action, value, min_out=None):
-    """Buy (value = coins to spend) or sell (value = shares to sell). Returns a status message.
-    min_out (optional) is the least the trader will accept: shares for a buy, coins for a sell. It guards
-    against the price moving between the quote and the trade."""
+def execute_trade(db, user_id, market_id, outcome_id, action, value, min_out=None, side="for"):
+    """Buy (value = coins to spend) or sell (value = shares to sell) on `side` ('for' or 'against').
+    On buys in multiple-choice markets, any held shares on the opposite side of the same outcome are sold first
+    up to the spend amount before opening shares on `side`. Returns a status message."""
+    if side not in VALID_SIDES:
+        raise TradeError("Unknown side.")
     db.execute("BEGIN IMMEDIATE")
     try:
         m = db.execute("SELECT * FROM markets WHERE id = ?", (market_id,)).fetchone()
@@ -1521,68 +1702,107 @@ def execute_trade(db, user_id, market_id, outcome_id, action, value, min_out=Non
         if outcome_id not in ids:
             raise TradeError("Unknown outcome.")
         idx = ids.index(outcome_id)
-        label = outs[idx]["label"]
-        q = [o["shares"] for o in outs]
+        raw_label = outs[idx]["label"]
         user = db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
-        pos = db.execute("SELECT * FROM positions WHERE user_id = ? AND outcome_id = ?",
-                         (user_id, outcome_id)).fetchone()
+        pos = db.execute("SELECT * FROM positions WHERE user_id = ? AND outcome_id = ? AND side = ?",
+                         (user_id, outcome_id, side)).fetchone()
         held = pos["shares"] if pos else 0.0
         held_cost = pos["cost"] if pos else 0.0
+        opp_s = opposite_side(side)
+        opp_pos = db.execute("SELECT * FROM positions WHERE user_id = ? AND outcome_id = ? AND side = ?",
+                             (user_id, outcome_id, opp_s)).fetchone()
+        opp_held = opp_pos["shares"] if opp_pos else 0.0
+        opp_cost = opp_pos["cost"] if opp_pos else 0.0
 
         fee = entry_fee_due(db, m, user_id) if action == "buy" else 0.0
-        shares, coins, late = check_trade(m, outs, idx, action, value, user["balance"], held, fee)
-        if min_out is not None and (shares if action == "buy" else coins) < min_out - 1e-9:
-            raise TradeError("The price moved since your quote. Check the new quote and try again.")
-        if fee:
-            creator = creator_name(db, m)
-            db.execute("UPDATE users SET balance = ROUND(balance - ?, 2) WHERE id = ?", (fee, user_id))
-            log_activity(db, user_id, "fee", -fee, m, f"Entry fee (first bet), paid to {creator}")
-            db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (fee, m["created_by"]))
-            log_activity(db, m["created_by"], "earning", fee, m, f"Entry fee from {user['username']}")
-            db.execute("INSERT INTO market_entries (market_id, user_id, creator_id, fee, created_at) VALUES (?, ?, ?, ?, ?)",
-                       (market_id, user_id, m["created_by"], fee, now_str()))
-        q[idx] += shares if action == "buy" else -shares
-        now_pct = lmsr.prices(q, m["b"])[idx] * 100
-        shares_centi, coins_cents, held_centi = (lmsr.to_centi_shares(shares), lmsr.to_cents(coins),
-                                                 lmsr.to_centi_shares(held))
-        if action == "buy":
-            d_shares_centi, d_cash = shares_centi, -coins
-            new_shares = lmsr.from_centi_shares(held_centi + shares_centi)
-            new_cost = lmsr.from_cents(lmsr.to_cents(held_cost) + coins_cents)
-            msg = (f"You paid Ⓜ{coins:,.2f} for {shares:,.2f} shares of “{label}”"
-                   + (f" plus a Ⓜ{fee:,.0f} entry fee to {creator}" if fee else "") +
-                   f". If it wins they pay Ⓜ{new_shares:,.2f} in total. Price now {now_pct:.0f}%.")
-            detail = f"Bought {shares:,.2f} shares of “{label}”"
-        else:
-            d_shares_centi, d_cash = -shares_centi, coins
-            new_shares = lmsr.from_centi_shares(held_centi - shares_centi)
-            new_cost = held_cost * (new_shares / held) if held > 0 else 0.0
-            msg = f"You received Ⓜ{coins:,.2f} for {shares:,.2f} shares of “{label}”. Price now {now_pct:.0f}%."
-            detail = f"Sold {shares:,.2f} shares of “{label}”"
+        plan = plan_trade(m, outs, idx, action, value, side=side, balance=user["balance"],
+                          held=held, opp_held=opp_held, fee=fee)
+        sell_leg, buy_leg = plan["sell_leg"], plan["buy_leg"]
+        if min_out is not None:
+            actual_out = buy_leg["shares"] if buy_leg else sell_leg["coins"]
+            if actual_out < min_out - 1e-9:
+                raise TradeError("The price moved since your quote. Check the new quote and try again.")
 
-        d_shares = lmsr.from_centi_shares(d_shares_centi)
-        db.execute("UPDATE outcomes SET shares = ? WHERE id = ?",
-                   (lmsr.from_centi_shares(lmsr.to_centi_shares(outs[idx]["shares"]) + d_shares_centi), outcome_id))
-        db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (d_cash, user_id))
-        log_activity(db, user_id, action, d_cash, m, detail)
-        if late:
-            t = late_multiplier(m)
-            # Paid to the market's creator; on markets without one, or when the creator trades their own market
-            # late, it leaves the game instead (paying yourself would cancel the penalty).
-            payee = m["created_by"] if m["created_by"] not in (None, user_id) else None
-            payee_name = creator_name(db, m) if payee else None
-            db.execute("UPDATE users SET balance = ROUND(balance - ?, 2) WHERE id = ?", (late, user_id))
-            log_activity(db, user_id, "fee", -late, m,
-                         f"Late trading fee (×{fmt_number(t)}, {shares:,.2f} shares at {coins / shares * 100:.0f}¢)"
-                         + (f", paid to {payee_name}" if payee else ""))
-            if payee:
-                db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (late, payee))
-                log_activity(db, payee, "earning", late, m, f"Late trading fee from {user['username']}")
-            msg += f" Late trading fee: Ⓜ{late:,.2f}" + (f" (paid to {payee_name})." if payee else ".")
+        now = now_str()
+        t_mult = late_multiplier(m)
+        payee = m["created_by"] if m["created_by"] not in (None, user_id) else None
+        payee_name = creator_name(db, m) if payee else None
+        parts = []
+        total_late = 0.0
+
+        if sell_leg:
+            s_side = sell_leg["side"]
+            s_shares, s_sc, s_coins, s_late = sell_leg["shares"], sell_leg["shares_centi"], sell_leg["coins"], sell_leg["late"]
+            s_label = side_label(raw_label, s_side)
+            cur_held = held if s_side == side else opp_held
+            cur_cost = held_cost if s_side == side else opp_cost
+            new_s = lmsr.from_centi_shares(lmsr.to_centi_shares(cur_held) - s_sc)
+            new_c = cur_cost * (new_s / cur_held) if cur_held > 0 else 0.0
+            apply_outcome_delta(db, outs, idx, s_side, -s_sc)
+            outs = get_outcomes(db, market_id)
+            db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (s_coins, user_id))
+            log_activity(db, user_id, "sell", s_coins, m, f"Sold {s_shares:,.2f} shares of “{s_label}”")
+            if s_late:
+                total_late = cents(total_late + s_late)
+                db.execute("UPDATE users SET balance = ROUND(balance - ?, 2) WHERE id = ?", (s_late, user_id))
+                log_activity(db, user_id, "fee", -s_late, m,
+                             f"Late trading fee (×{fmt_number(t_mult)}, {s_shares:,.2f} shares at {s_coins / s_shares * 100:.0f}¢)"
+                             + (f", paid to {payee_name}" if payee else ""))
+                if payee:
+                    db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (s_late, payee))
+                    log_activity(db, payee, "earning", s_late, m, f"Late trading fee from {user['username']}")
+            set_position(db, user_id, outcome_id, new_s, new_c, side=s_side)
+            db.execute("INSERT INTO trades (user_id, market_id, outcome_id, side, shares, amount, created_at) "
+                       "VALUES (?, ?, ?, ?, ?, ?, ?)", (user_id, market_id, outcome_id, s_side, -s_shares, -s_coins, now))
+            if action == "buy":
+                parts.append(f"Sold {s_shares:,.2f} shares of “{s_label}” for Ⓜ{s_coins:,.2f}")
+            else:
+                parts.append(f"You received Ⓜ{s_coins:,.2f} for {s_shares:,.2f} shares of “{s_label}”")
+
+        if buy_leg:
+            b_side = buy_leg["side"]
+            b_shares, b_sc, b_coins, b_late, b_fee = (buy_leg["shares"], buy_leg["shares_centi"],
+                                                      buy_leg["coins"], buy_leg["late"], buy_leg["fee"])
+            b_label = side_label(raw_label, b_side)
+            creator = creator_name(db, m)
+            if b_fee:
+                db.execute("UPDATE users SET balance = ROUND(balance - ?, 2) WHERE id = ?", (b_fee, user_id))
+                log_activity(db, user_id, "fee", -b_fee, m, f"Entry fee (first bet), paid to {creator}")
+                db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (b_fee, m["created_by"]))
+                log_activity(db, m["created_by"], "earning", b_fee, m, f"Entry fee from {user['username']}")
+                db.execute("INSERT INTO market_entries (market_id, user_id, creator_id, fee, created_at) VALUES (?, ?, ?, ?, ?)",
+                           (market_id, user_id, m["created_by"], b_fee, now))
+            new_s = lmsr.from_centi_shares(lmsr.to_centi_shares(held) + b_sc)
+            new_c = lmsr.from_cents(lmsr.to_cents(held_cost) + lmsr.to_cents(b_coins))
+            apply_outcome_delta(db, outs, idx, b_side, b_sc)
+            db.execute("UPDATE users SET balance = ROUND(balance - ?, 2) WHERE id = ?", (b_coins, user_id))
+            log_activity(db, user_id, "buy", -b_coins, m, f"Bought {b_shares:,.2f} shares of “{b_label}”")
+            if b_late:
+                total_late = cents(total_late + b_late)
+                db.execute("UPDATE users SET balance = ROUND(balance - ?, 2) WHERE id = ?", (b_late, user_id))
+                log_activity(db, user_id, "fee", -b_late, m,
+                             f"Late trading fee (×{fmt_number(t_mult)}, {b_shares:,.2f} shares at {b_coins / b_shares * 100:.0f}¢)"
+                             + (f", paid to {payee_name}" if payee else ""))
+                if payee:
+                    db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (b_late, payee))
+                    log_activity(db, payee, "earning", b_late, m, f"Late trading fee from {user['username']}")
+            set_position(db, user_id, outcome_id, new_s, new_c, side=b_side)
+            db.execute("INSERT INTO trades (user_id, market_id, outcome_id, side, shares, amount, created_at) "
+                       "VALUES (?, ?, ?, ?, ?, ?, ?)", (user_id, market_id, outcome_id, b_side, b_shares, b_coins, now))
+            win_text = f"If “{raw_label}” doesn't win" if b_side == "against" else "If it wins"
+            if sell_leg:
+                parts.append(f"bought {b_shares:,.2f} shares of “{b_label}” for Ⓜ{b_coins:,.2f} ({win_text.lower()} they pay Ⓜ{new_s:,.2f} in total)")
+            else:
+                parts.append(f"You paid Ⓜ{b_coins:,.2f} for {b_shares:,.2f} shares of “{b_label}”"
+                             + (f" plus a Ⓜ{b_fee:,.0f} entry fee to {creator}" if b_fee else "")
+                             + f". {win_text} they pay Ⓜ{new_s:,.2f} in total")
+
+        now_pct = plan["new_price"] * 100
+        price_word = "Against price" if side == "against" else "Price"
+        msg = (" and ".join(parts) if (sell_leg and buy_leg) else parts[0]) + f". {price_word} now {now_pct:.0f}%."
+        if total_late:
+            msg += f" Late trading fee: Ⓜ{total_late:,.2f}" + (f" (paid to {payee_name})." if payee else ".")
         msg += f" Balance: Ⓜ{db.execute('SELECT balance FROM users WHERE id = ?', (user_id,)).fetchone()[0]:,.2f}."
-        set_position(db, user_id, outcome_id, new_shares, new_cost)
-        db.execute("INSERT INTO trades (user_id, market_id, outcome_id, shares, amount, created_at) "
-                   "VALUES (?, ?, ?, ?, ?, ?)", (user_id, market_id, outcome_id, d_shares, -d_cash, now_str()))
         snapshot_prices(db, market_id, m["b"])
         process_limit_orders(db, market_id)
         db.execute("COMMIT")
@@ -1712,42 +1932,97 @@ def settle_black_friday(db):
 
 def _try_fill_limit_order(db, m, outs, idx, order):
     """Attempt to fill a triggered limit order up to its limit_price without putting the user into debt
-    or exceeding held shares. Must be called inside an open transaction. Returns fill info dict or None."""
+    or exceeding held shares. Supports side='for' and side='against', and unwinds opposite-side shares
+    first on buys in multiple-choice markets. Must be called inside an open transaction."""
     uid = order["user_id"]
     market_id = m["id"]
     outcome_id = order["outcome_id"]
     action = order["action"]
+    side = (order["side"] if "side" in order.keys() else None) or "for"
     limit_price = float(order["limit_price"])
 
     if trade_block_reason(db, uid, market_id):
         return None
     if action == "buy" and overdue_block(db, uid):
         return None
+    if side == "against" and not is_multi_market(m, outs):
+        return None
 
     user = db.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
     if user is None:
         return None
-    pos = db.execute("SELECT * FROM positions WHERE user_id = ? AND outcome_id = ?",
-                     (uid, outcome_id)).fetchone()
+    pos = db.execute("SELECT * FROM positions WHERE user_id = ? AND outcome_id = ? AND side = ?",
+                     (uid, outcome_id, side)).fetchone()
     held = pos["shares"] if pos else 0.0
     held_cost = pos["cost"] if pos else 0.0
     held_centi = lmsr.to_centi_shares(held)
     q_centi = [lmsr.to_centi_shares(o["shares"]) for o in outs]
     q = [x / lmsr.SHARES_SCALE for x in q_centi]
     t = late_multiplier(m)
-    label = outs[idx]["label"]
+    raw_label = outs[idx]["label"]
+    label = side_label(raw_label, side)
 
     if action == "buy":
         rem_cents = lmsr.to_cents(order["remaining"])
         if rem_cents <= 0:
             return None
+        max_sc_price = (lmsr.max_buy_against_shares_to_price_centi(q_centi, m["b"], idx, limit_price)
+                        if side == "against"
+                        else lmsr.max_buy_shares_to_price_centi(q_centi, m["b"], idx, limit_price))
+        if max_sc_price <= 0:
+            return None
+
+        # Sell opposite-side shares first on buys in multiple-choice markets (up to limit_price and remaining budget).
+        if is_multi_market(m, outs):
+            opp_s = opposite_side(side)
+            opp_pos = db.execute("SELECT * FROM positions WHERE user_id = ? AND outcome_id = ? AND side = ?",
+                                 (uid, outcome_id, opp_s)).fetchone()
+            opp_held = opp_pos["shares"] if opp_pos else 0.0
+            opp_cost = opp_pos["cost"] if opp_pos else 0.0
+            opp_centi = lmsr.to_centi_shares(opp_held)
+            if opp_centi > 0:
+                cap_sc = min(opp_centi, max_sc_price)
+                sell_sc, sell_coins_c = lmsr.sell_shares_for_proceeds_centi(
+                    q_centi, m["b"], idx, cap_sc, rem_cents, against=(opp_s == "against")
+                )
+                if sell_sc > 0 and sell_coins_c >= 1:
+                    shares = lmsr.from_centi_shares(sell_sc)
+                    coins = lmsr.from_cents(sell_coins_c)
+                    late = min(late_fee(shares, coins / shares, t, buy=False), coins)
+                    new_opp_shares = lmsr.from_centi_shares(opp_centi - sell_sc)
+                    new_opp_cost = opp_cost * (new_opp_shares / opp_held) if opp_held > 0 else 0.0
+                    opp_label = side_label(raw_label, opp_s)
+                    now = now_str()
+                    apply_outcome_delta(db, outs, idx, opp_s, -sell_sc)
+                    db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (coins, uid))
+                    log_activity(db, uid, "sell", coins, m,
+                                 f"Limit unwind: sold {shares:,.2f} shares of “{opp_label}” (limit {limit_price * 100:.0f}%)")
+                    if late:
+                        payee = m["created_by"] if m["created_by"] not in (None, uid) else None
+                        payee_name = creator_name(db, m) if payee else None
+                        db.execute("UPDATE users SET balance = ROUND(balance - ?, 2) WHERE id = ?", (late, uid))
+                        log_activity(db, uid, "fee", -late, m,
+                                     f"Late trading fee (×{fmt_number(t)}, {shares:,.2f} shares at {coins / shares * 100:.0f}¢)"
+                                     + (f", paid to {payee_name}" if payee else ""))
+                        if payee:
+                            db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (late, payee))
+                            log_activity(db, payee, "earning", late, m, f"Late trading fee from {user['username']}")
+                    set_position(db, uid, outcome_id, new_opp_shares, new_opp_cost, side=opp_s)
+                    db.execute("INSERT INTO trades (user_id, market_id, outcome_id, side, shares, amount, created_at, via) "
+                               "VALUES (?, ?, ?, ?, ?, ?, ?, 'limit')",
+                               (uid, market_id, outcome_id, opp_s, -shares, -coins, now))
+                    new_rem_cents = max(0, rem_cents - sell_coins_c)
+                    new_rem = lmsr.from_cents(new_rem_cents)
+                    new_status = "filled" if new_rem_cents <= 0 else "open"
+                    db.execute("UPDATE limit_orders SET remaining = ?, status = ?, updated_at = ? WHERE id = ?",
+                               (new_rem, new_status, now, order["id"]))
+                    return {"order_id": order["id"], "user_id": uid, "action": "unwind", "side": opp_s,
+                            "shares": shares, "coins": coins, "fee": 0.0, "late": late}
+
         fee = entry_fee_due(db, m, uid)
         fee_cents = lmsr.to_cents(fee)
         bal_cents = lmsr.to_cents(user["balance"])
         if bal_cents <= fee_cents:
-            return None
-        max_sc_price = lmsr.max_buy_shares_to_price_centi(q_centi, m["b"], idx, limit_price)
-        if max_sc_price <= 0:
             return None
 
         # Cap shares by remaining order budget (coins before fees) and by user's available cash (never debt).
@@ -1755,7 +2030,8 @@ def _try_fill_limit_order(db, m, outs, idx, order):
         if max_spend_cents <= 0:
             return None
         try:
-            max_sc_spend, _ = lmsr.quote_buy_cents(q_centi, m["b"], idx, max_spend_cents)
+            quote_fn = lmsr.quote_buy_against_cents if side == "against" else lmsr.quote_buy_cents
+            max_sc_spend, _ = quote_fn(q_centi, m["b"], idx, max_spend_cents)
         except ValueError:
             return None
 
@@ -1763,8 +2039,10 @@ def _try_fill_limit_order(db, m, outs, idx, order):
         if hi <= 0:
             return None
 
+        cost_fn = lmsr.cost_for_against_shares if side == "against" else lmsr.cost_for_shares
+
         def buy_total_cents(sc):
-            cost_c = math.ceil(lmsr.cost_for_shares(q, m["b"], idx, sc / lmsr.SHARES_SCALE) * lmsr.CENTS_PER_COIN)
+            cost_c = math.ceil(cost_fn(q, m["b"], idx, sc / lmsr.SHARES_SCALE) * lmsr.CENTS_PER_COIN)
             if cost_c <= 0:
                 return 0, 0, 0
             sh = sc / lmsr.SHARES_SCALE
@@ -1818,13 +2096,18 @@ def _try_fill_limit_order(db, m, outs, idx, order):
         rem_sc = lmsr.to_centi_shares(order["remaining"])
         if rem_sc <= 0 or held_centi <= 0:
             return None
-        max_sc_price = lmsr.max_sell_shares_to_price_centi(q_centi, m["b"], idx, limit_price)
+        max_sc_price = (lmsr.max_sell_against_shares_to_price_centi(q_centi, m["b"], idx, limit_price)
+                        if side == "against"
+                        else lmsr.max_sell_shares_to_price_centi(q_centi, m["b"], idx, limit_price))
         if max_sc_price <= 0:
             return None
-        shares_centi = min(max_sc_price, rem_sc, held_centi, q_centi[idx])
+        avail_sc = (min(q_centi[k] for k in range(len(q_centi)) if k != idx)
+                    if side == "against" else q_centi[idx])
+        shares_centi = min(max_sc_price, rem_sc, held_centi, avail_sc)
         if shares_centi <= 0:
             return None
-        proceeds_cents = lmsr.quote_sell_cents(q_centi, m["b"], idx, shares_centi)
+        quote_fn = lmsr.quote_sell_against_cents if side == "against" else lmsr.quote_sell_cents
+        proceeds_cents = quote_fn(q_centi, m["b"], idx, shares_centi)
         if proceeds_cents < 1:
             return None
         shares = lmsr.from_centi_shares(shares_centi)
@@ -1842,8 +2125,7 @@ def _try_fill_limit_order(db, m, outs, idx, order):
 
     now = now_str()
     d_shares = lmsr.from_centi_shares(d_shares_centi)
-    db.execute("UPDATE outcomes SET shares = ? WHERE id = ?",
-               (lmsr.from_centi_shares(q_centi[idx] + d_shares_centi), outcome_id))
+    apply_outcome_delta(db, outs, idx, side, d_shares_centi)
     db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (d_cash, uid))
     log_activity(db, uid, action, d_cash, m, detail)
     if late:
@@ -1856,13 +2138,13 @@ def _try_fill_limit_order(db, m, outs, idx, order):
         if payee:
             db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (late, payee))
             log_activity(db, payee, "earning", late, m, f"Late trading fee from {user['username']}")
-    set_position(db, uid, outcome_id, new_shares, new_cost)
-    db.execute("INSERT INTO trades (user_id, market_id, outcome_id, shares, amount, created_at, via) "
-               "VALUES (?, ?, ?, ?, ?, ?, 'limit')",
-               (uid, market_id, outcome_id, d_shares, -d_cash, now))
+    set_position(db, uid, outcome_id, new_shares, new_cost, side=side)
+    db.execute("INSERT INTO trades (user_id, market_id, outcome_id, side, shares, amount, created_at, via) "
+               "VALUES (?, ?, ?, ?, ?, ?, ?, 'limit')",
+               (uid, market_id, outcome_id, side, d_shares, -d_cash, now))
     db.execute("UPDATE limit_orders SET remaining = ?, status = ?, updated_at = ? WHERE id = ?",
                (new_rem, new_status, now, order["id"]))
-    return {"order_id": order["id"], "user_id": uid, "action": action,
+    return {"order_id": order["id"], "user_id": uid, "action": action, "side": side,
             "shares": shares, "coins": coins, "fee": fee, "late": late}
 
 
@@ -1873,7 +2155,7 @@ def process_limit_orders(db, market_id, max_steps=100):
     if m is None or market_state(m) != "open":
         return []
     fills = []
-    skipped = {}  # order_id -> (balance_cents, held_centi, rounded_price)
+    skipped = {}  # order_id -> (balance_cents, for_centi, against_centi, rounded_price)
     for _ in range(max_steps):
         outs = get_outcomes(db, market_id)
         if not outs:
@@ -1889,24 +2171,28 @@ def process_limit_orders(db, market_id, max_steps=100):
             idx = id_to_idx.get(o["outcome_id"])
             if idx is None:
                 continue
-            p = p_list[idx]
+            side = (o["side"] if "side" in o.keys() else None) or "for"
+            p = (1.0 - p_list[idx]) if side == "against" else p_list[idx]
             lp = float(o["limit_price"])
             if o["action"] == "buy" and p <= lp + 1e-12:
-                candidates.append((-(lp - p), o["id"], idx, o))
+                candidates.append((-(lp - p), o["id"], idx, o, p))
             elif o["action"] == "sell" and p >= lp - 1e-12:
-                candidates.append((-(p - lp), o["id"], idx, o))
+                candidates.append((-(p - lp), o["id"], idx, o, p))
         if not candidates:
             break
         candidates.sort(key=lambda item: (item[0], item[1]))
         filled_any = False
-        for _, oid, idx, order in candidates:
+        for _, oid, idx, order, eff_p in candidates:
             u_row = db.execute("SELECT balance FROM users WHERE id = ?", (order["user_id"],)).fetchone()
-            p_row = db.execute("SELECT shares FROM positions WHERE user_id = ? AND outcome_id = ?",
-                               (order["user_id"], order["outcome_id"])).fetchone()
+            p_rows = {r["side"]: r["shares"] for r in db.execute(
+                "SELECT side, shares FROM positions WHERE user_id = ? AND outcome_id = ?",
+                (order["user_id"], order["outcome_id"]),
+            ).fetchall()}
             state_key = (
                 lmsr.to_cents(u_row["balance"]) if u_row else 0,
-                lmsr.to_centi_shares(p_row["shares"]) if p_row else 0,
-                round(p_list[idx], 8),
+                lmsr.to_centi_shares(p_rows.get("for", 0.0)),
+                lmsr.to_centi_shares(p_rows.get("against", 0.0)),
+                round(eff_p, 8),
             )
             if skipped.get(oid) == state_key:
                 continue
@@ -1924,10 +2210,12 @@ def process_limit_orders(db, market_id, max_steps=100):
     return fills
 
 
-def place_limit_order(db, user_id, market_id, outcome_id, action, value, limit_price):
-    """Create a standing limit order (buy or sell) and immediately process it if marketable."""
+def place_limit_order(db, user_id, market_id, outcome_id, action, value, limit_price, side="for"):
+    """Create a standing limit order (buy or sell, for or against) and immediately process it if marketable."""
     if action not in ("buy", "sell"):
         raise TradeError("Unknown action.")
+    if side not in VALID_SIDES:
+        raise TradeError("Unknown side.")
     if not math.isfinite(limit_price) or limit_price < 0.01 - 1e-9 or limit_price > 0.99 + 1e-9:
         raise TradeError("Limit price must be between 1% and 99%.")
     limit_price = round(min(max(limit_price, 0.01), 0.99), 4)
@@ -1955,15 +2243,17 @@ def place_limit_order(db, user_id, market_id, outcome_id, action, value, limit_p
             if block:
                 raise TradeError(block)
         outs = get_outcomes(db, market_id)
+        if side == "against" and not is_multi_market(m, outs):
+            raise TradeError("Betting against an outcome is only available on multiple-choice markets.")
         ids = [o["id"] for o in outs]
         if outcome_id not in ids:
             raise TradeError("Unknown outcome.")
-        label = outs[ids.index(outcome_id)]["label"]
+        label = side_label(outs[ids.index(outcome_id)]["label"], side)
         now = now_str()
         cur = db.execute(
-            "INSERT INTO limit_orders (user_id, market_id, outcome_id, action, limit_price, amount, remaining, "
-            "status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)",
-            (user_id, market_id, outcome_id, action, limit_price, amount, amount, now, now),
+            "INSERT INTO limit_orders (user_id, market_id, outcome_id, side, action, limit_price, amount, remaining, "
+            "status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)",
+            (user_id, market_id, outcome_id, side, action, limit_price, amount, amount, now, now),
         )
         oid = cur.lastrowid
         fills = process_limit_orders(db, market_id)
@@ -1971,19 +2261,30 @@ def place_limit_order(db, user_id, market_id, outcome_id, action, value, limit_p
         db.execute("COMMIT")
 
         my_fills = [f for f in fills if f["order_id"] == oid]
-        filled_shares = sum(f["shares"] for f in my_fills)
-        filled_coins = sum(f["coins"] for f in my_fills)
+        buy_fills = [f for f in my_fills if f["action"] != "unwind"]
+        unwind_fills = [f for f in my_fills if f["action"] == "unwind"]
+        filled_shares = sum(f["shares"] for f in buy_fills)
+        filled_coins = sum(f["coins"] for f in buy_fills)
+        unwind_shares = sum(f["shares"] for f in unwind_fills)
+        unwind_coins = sum(f["coins"] for f in unwind_fills)
         pct_val = round(limit_price * 100, 1)
         pct_str = f"{pct_val:.0f}%" if pct_val == int(pct_val) else f"{pct_val:.1f}%"
         if order["status"] == "filled":
             if action == "buy":
+                if unwind_fills and buy_fills:
+                    return (f"Limit buy filled immediately: unwound {unwind_shares:,.2f} opposite shares for Ⓜ{unwind_coins:,.2f} "
+                            f"and paid Ⓜ{filled_coins:,.2f} for {filled_shares:,.2f} shares of “{label}” (limit {pct_str}).")
+                if unwind_fills:
+                    return (f"Limit buy filled immediately by selling {unwind_shares:,.2f} opposite shares for Ⓜ{unwind_coins:,.2f} "
+                            f"(limit {pct_str}).")
                 return (f"Limit buy filled immediately: paid Ⓜ{filled_coins:,.2f} for {filled_shares:,.2f} shares "
                         f"of “{label}” (limit {pct_str}).")
             return (f"Limit sell filled immediately: sold {filled_shares:,.2f} shares of “{label}” "
                     f"for Ⓜ{filled_coins:,.2f} (limit {pct_str}).")
         if my_fills:
             if action == "buy":
-                return (f"Limit buy partially filled (Ⓜ{filled_coins:,.2f} for {filled_shares:,.2f} shares of “{label}”). "
+                done_coins = unwind_coins + filled_coins
+                return (f"Limit buy partially filled (Ⓜ{done_coins:,.2f} on “{label}”). "
                         f"Remaining Ⓜ{order['remaining']:,.2f} stays open at {pct_str} or lower.")
             return (f"Limit sell partially filled ({filled_shares:,.2f} shares of “{label}” for Ⓜ{filled_coins:,.2f}). "
                     f"Remaining {order['remaining']:,.2f} shares stay open at {pct_str} or higher.")
@@ -2034,11 +2335,19 @@ def resolve_market(db, market_id, outcome_id, resolved_by=None, automatic=False)
                                   (market_id,)).fetchone()):
                 raise TradeError("Not ready to finalize.")
         outs = {o["id"]: o["label"] for o in get_outcomes(db, market_id)}
-        winners = db.execute("SELECT user_id, shares FROM positions WHERE outcome_id = ?", (outcome_id,)).fetchall()
+        # Winning positions: 'for' on the winning outcome, and 'against' on any other outcome in this market.
+        winners_for = db.execute("SELECT user_id, shares, outcome_id, side FROM positions "
+                                 "WHERE outcome_id = ? AND side = 'for' AND shares > 1e-9", (outcome_id,)).fetchall()
+        winners_against = db.execute("SELECT p.user_id, p.shares, p.outcome_id, p.side FROM positions p "
+                                     "JOIN outcomes o ON o.id = p.outcome_id "
+                                     "WHERE o.market_id = ? AND p.outcome_id != ? AND p.side = 'against' AND p.shares > 1e-9",
+                                     (market_id, outcome_id)).fetchall()
+        winners = list(winners_for) + list(winners_against)
         for w in winners:
             db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (w["shares"], w["user_id"]))
+            lbl = side_label(outs[w["outcome_id"]], w["side"])
             log_activity(db, w["user_id"], "payout", w["shares"], m,
-                         f"Won: {w['shares']:,.2f} “{outs[outcome_id]}” shares paid Ⓜ1 each")
+                         f"Won: {w['shares']:,.2f} “{lbl}” shares paid Ⓜ1 each")
         # Whatever is left in the pot after paying Ⓜ1 per winning share goes to the winners in proportion to their
         # unhedged winning shares (see leftover_and_weights). If the pot is short, the house covers the gap.
         # Positions aren't changed by paying out, so computing this after the Ⓜ1 payments above is fine.
@@ -2053,11 +2362,13 @@ def resolve_market(db, market_id, outcome_id, resolved_by=None, automatic=False)
                     log_activity(db, uid, "payout", cut, m,
                                  f"Bonus: your share of the Ⓜ{leftover:,.2f} left in the pot")
                     leftover_paid += cut
-        for p in db.execute("SELECT p.user_id, p.shares, p.outcome_id FROM positions p JOIN outcomes o "
-                            "ON o.id = p.outcome_id WHERE o.market_id = ? AND p.outcome_id != ? AND p.shares > 1e-9",
-                            (market_id, outcome_id)).fetchall():
+        for p in db.execute("SELECT p.user_id, p.shares, p.outcome_id, p.side FROM positions p JOIN outcomes o "
+                            "ON o.id = p.outcome_id WHERE o.market_id = ? AND p.shares > 1e-9 AND "
+                            "((p.side = 'for' AND p.outcome_id != ?) OR (p.side = 'against' AND p.outcome_id = ?))",
+                            (market_id, outcome_id, outcome_id)).fetchall():
+            lbl = side_label(outs[p["outcome_id"]], p["side"])
             log_activity(db, p["user_id"], "loss", 0, m,
-                         f"Lost: {p['shares']:,.2f} “{outs[p['outcome_id']]}” shares paid nothing")
+                         f"Lost: {p['shares']:,.2f} “{lbl}” shares paid nothing")
         db.execute("UPDATE markets SET status = 'resolved', resolved_outcome_id = ?, resolved_at = ?, "
                    "resolved_by = ?, leftover_paid = ? WHERE id = ?",
                    (outcome_id, now_str(), resolved_by, cents(leftover_paid), market_id))
@@ -3468,22 +3779,33 @@ def market(mid):
         index = {o["id"]: i for i, o in enumerate(b["outcomes"])}
         for p in db.execute(
                 "SELECT p.* FROM positions p JOIN outcomes o ON o.id = p.outcome_id "
-                "WHERE p.user_id = ? AND o.market_id = ? ORDER BY o.position", (g.user["id"], mid)):
+                "WHERE p.user_id = ? AND o.market_id = ? ORDER BY o.position, p.side DESC", (g.user["id"], mid)):
             o = by_id[p["outcome_id"]]
+            pside = p["side"] or "for"
             # Resolved markets pay 1 per winning share; otherwise show what the shares would sell for now.
-            value = (p["shares"] * o["price"] if b["m"]["status"] == "resolved"
-                     else 0.0 if b["m"]["status"] == "cancelled"
-                     else lmsr.sell_value(q, b["m"]["b"], index[p["outcome_id"]], p["shares"]))
-            my_positions.append({"outcome": o, "shares": p["shares"], "cost": p["cost"], "value": value,
+            if b["m"]["status"] == "resolved":
+                won = (o["id"] != b["m"]["resolved_outcome_id"]) if pside == "against" else (o["id"] == b["m"]["resolved_outcome_id"])
+                value = p["shares"] if won else 0.0
+            elif b["m"]["status"] == "cancelled":
+                won = False
+                value = 0.0
+            else:
+                won = False
+                value = (lmsr.sell_against_value(q, b["m"]["b"], index[p["outcome_id"]], p["shares"])
+                         if pside == "against"
+                         else lmsr.sell_value(q, b["m"]["b"], index[p["outcome_id"]], p["shares"]))
+            my_positions.append({"outcome": o, "side": pside, "display_label": side_label(o["label"], pside),
+                                 "shares": p["shares"], "cost": p["cost"], "value": value, "won": won,
                                  "bonus": 0.0,
-                                 "est_bonus": estimated_bonus(db, mid, p["outcome_id"], g.user["id"])
-                                 if b["m"]["status"] == "open" else 0.0})
+                                 "est_bonus": (estimated_bonus(db, mid, p["outcome_id"], g.user["id"])
+                                               if b["m"]["status"] == "open" and pside == "for" else 0.0)})
         if b["m"]["status"] == "resolved":  # the leftover-pot bonus belongs with the winning position
             bonus = leftover_bonus(db, g.user["id"], mid)
             for p in my_positions:
-                if p["outcome"]["id"] == b["m"]["resolved_outcome_id"]:
+                if p["won"]:
                     p["bonus"] = bonus
                     p["value"] += bonus
+                    break
     my_limit_orders = []
     if g.user:
         by_id = {o["id"]: o for o in b["outcomes"]}
@@ -3493,7 +3815,10 @@ def market(mid):
         ).fetchall():
             o = by_id.get(lo["outcome_id"])
             if o:
-                my_limit_orders.append({**dict(lo), "label": o["label"], "current_price": o["price"]})
+                lo_side = (lo["side"] if "side" in lo.keys() else None) or "for"
+                cur_p = (1.0 - o["price"]) if lo_side == "against" else o["price"]
+                my_limit_orders.append({**dict(lo), "side": lo_side, "label": side_label(o["label"], lo_side),
+                                        "current_price": cur_p})
     block_reason = trade_block_reason(db, g.user["id"], mid) if g.user else None
     blocked, all_users = [], []
     if g.user and g.user["is_admin"]:
@@ -3589,6 +3914,9 @@ def trade(mid):
     try:
         db = get_db()
         action = request.form.get("action")
+        side = normalize_side(request.form.get("side"))
+        if side is None:
+            raise TradeError("Unknown side.")
         order_type = (request.form.get("order_type") or "market").strip().lower()
         mkt = db.execute("SELECT * FROM markets WHERE id = ?", (mid,)).fetchone()
         fee_due = bool(mkt) and entry_fee_due(db, mkt, g.user["id"]) > 0
@@ -3599,11 +3927,11 @@ def trade(mid):
                     raise ValueError
             except ValueError:
                 raise TradeError("Enter a valid limit percentage between 1% and 99%.")
-            flash(place_limit_order(db, g.user["id"], mid, outcome_id, action, value, limit_pct / 100.0), "success")
+            flash(place_limit_order(db, g.user["id"], mid, outcome_id, action, value, limit_pct / 100.0, side=side), "success")
             if fee_due and entry_fee_due(db, mkt, g.user["id"]) == 0:
                 rescore(db, g.user["id"], mkt["created_by"])
         else:
-            flash(execute_trade(db, g.user["id"], mid, outcome_id, action, value, min_out), "success")
+            flash(execute_trade(db, g.user["id"], mid, outcome_id, action, value, min_out, side=side), "success")
             if fee_due:  # paid an entry fee to the market's creator: money moving between linked accounts is a signal
                 rescore(db, g.user["id"], mkt["created_by"])
             # the next page plays a short animation: confetti in the outcome's colour, the balance ticking over
@@ -3612,8 +3940,9 @@ def trade(mid):
             ids = [o["id"] for o in get_outcomes(db, mid)]
             idx = ids.index(outcome_id) if outcome_id in ids else 0
             binary = is_binary(labels) or (m is not None and m["ou_line"] is not None)
+            color = "--no" if side == "against" else (("--yes" if idx == 0 else "--no") if binary else f"--c{idx}")
             session["celebrate"] = {"kind": "buy" if action == "buy" else "sell", "from": g.user["balance"],
-                                    "color": ("--yes" if idx == 0 else "--no") if binary else f"--c{idx}"}
+                                    "color": color}
     except TradeError as e:
         flash(str(e), "error")
     return redirect(url_for("market", mid=mid))
@@ -3649,7 +3978,8 @@ def quote():
         oid = int(request.args["outcome"])
         value = float(request.args["value"])
         action = request.args["action"]
-        if not math.isfinite(value) or value <= 0:
+        side = normalize_side(request.args.get("side"))
+        if side is None or not math.isfinite(value) or value <= 0:
             raise ValueError
     except (KeyError, ValueError):
         return jsonify(ok=False)
@@ -3662,31 +3992,57 @@ def quote():
         return jsonify(ok=False, error="Unknown outcome.")
     i = ids.index(oid)
     balance = held = None  # logged-out visitors still get a price preview
+    opp_held = 0.0
     try:
         if g.user:
             block = trade_block_reason(db, g.user["id"], mid) or (overdue_block(db, g.user["id"]) if action == "buy" else None)
             if block:
                 raise TradeError(block)
-            pos = db.execute("SELECT shares FROM positions WHERE user_id = ? AND outcome_id = ?",
-                             (g.user["id"], oid)).fetchone()
-            balance, held = g.user["balance"], pos["shares"] if pos else 0.0
+            pos = db.execute("SELECT shares FROM positions WHERE user_id = ? AND outcome_id = ? AND side = ?",
+                             (g.user["id"], oid, side)).fetchone()
+            opp_pos = db.execute("SELECT shares FROM positions WHERE user_id = ? AND outcome_id = ? AND side = ?",
+                                 (g.user["id"], oid, opposite_side(side))).fetchone()
+            balance = g.user["balance"]
+            held = pos["shares"] if pos else 0.0
+            opp_held = opp_pos["shares"] if opp_pos else 0.0
             fee = entry_fee_due(db, m, g.user["id"]) if action == "buy" else 0.0
         else:
             fee = ENTRY_FEE if action == "buy" and m["created_by"] is not None else 0.0
-        shares, coins, late = check_trade(m, outs, i, action, value, balance, held, fee)
+        plan = plan_trade(m, outs, i, action, value, side=side, balance=balance, held=held, opp_held=opp_held, fee=fee)
     except TradeError as e:
         return jsonify(ok=False, error=str(e))
-    q = [o["shares"] for o in outs]
-    q[i] += shares if action == "buy" else -shares
+    sell_leg, buy_leg = plan["sell_leg"], plan["buy_leg"]
     late_to = creator_name(db, m) if m["created_by"] is not None and not (g.user and g.user["id"] == m["created_by"]) else None
-    est_bonus = 0.0
-    if action == "buy":  # the leftover-pot bonus this bet would get if its outcome won right after it
-        who = g.user["id"] if g.user else "visitor"
-        est_bonus = estimated_bonus(db, mid, oid, who, (who, oid, shares, coins))
-    return jsonify(ok=True, shares=round(shares, 4), coins=coins, entry_fee=fee, creator=creator_name(db, m),
-                   late_fee=late, late_multiplier=late_multiplier(m), late_fee_to=late_to, est_bonus=est_bonus,
+    if action == "buy":
+        shares = buy_leg["shares"] if buy_leg else 0.0
+        coins = buy_leg["coins"] if buy_leg else 0.0
+        entry_f = buy_leg["fee"] if buy_leg else 0.0
+        late = cents((buy_leg["late"] if buy_leg else 0.0) + (sell_leg["late"] if sell_leg else 0.0))
+        est_bonus = 0.0
+        if buy_leg and side == "for":
+            who = g.user["id"] if g.user else "visitor"
+            est_bonus = estimated_bonus(db, mid, oid, who, (who, oid, shares, coins))
+        return jsonify(
+            ok=True, side=side, shares=round(shares, 4), coins=coins, entry_fee=entry_f,
+            creator=creator_name(db, m), late_fee=late, late_multiplier=late_multiplier(m),
+            late_fee_to=late_to, est_bonus=est_bonus,
+            avg_price=(coins / shares) if shares else 0,
+            new_price=plan["new_price"],
+            unwind=({
+                "side": sell_leg["side"], "shares": round(sell_leg["shares"], 4),
+                "coins": sell_leg["coins"], "late_fee": sell_leg["late"],
+            } if sell_leg else None),
+            buy=({
+                "side": buy_leg["side"], "shares": round(buy_leg["shares"], 4),
+                "coins": buy_leg["coins"], "late_fee": buy_leg["late"], "entry_fee": buy_leg["fee"],
+            } if buy_leg else None),
+        )
+    shares, coins, late = sell_leg["shares"], sell_leg["coins"], sell_leg["late"]
+    return jsonify(ok=True, side=side, shares=round(shares, 4), coins=coins, entry_fee=0.0,
+                   creator=creator_name(db, m), late_fee=late, late_multiplier=late_multiplier(m),
+                   late_fee_to=late_to, est_bonus=0.0,
                    avg_price=coins / shares if shares else 0,
-                   new_price=lmsr.prices(q, m["b"])[i])
+                   new_price=plan["new_price"], unwind=None, buy=None)
 
 
 # ---------------------------------------------------------------- routes: people
@@ -3701,6 +4057,7 @@ def portfolio():
         "JOIN outcomes o ON o.id = p.outcome_id JOIN markets m ON m.id = o.market_id "
         "WHERE p.user_id = ? ORDER BY m.closes_at", (uid,)).fetchall()
     bundles = {}
+    bonus_credited = set()
     active, settled = [], []
     for r in rows:
         if r["market_id"] not in bundles:
@@ -3709,19 +4066,29 @@ def portfolio():
         b = bundles[r["market_id"]]
         outs = b["outcomes"]
         i = next(k for k, o in enumerate(outs) if o["id"] == r["outcome_id"])
-        price = outs[i]["price"]
+        pside = r["side"] or "for"
+        price = (1.0 - outs[i]["price"]) if pside == "against" else outs[i]["price"]
         if b["m"]["status"] == "open":  # open or awaiting result: value = what the shares would sell for now
-            value = lmsr.sell_value([o["shares"] for o in outs], b["m"]["b"], i, r["shares"])
+            q = [o["shares"] for o in outs]
+            value = (lmsr.sell_against_value(q, b["m"]["b"], i, r["shares"])
+                     if pside == "against" else lmsr.sell_value(q, b["m"]["b"], i, r["shares"]))
+            won = False
         elif b["m"]["status"] == "cancelled":
             value = 0.0  # refunded when the market was cancelled
+            won = False
         else:
-            value = r["shares"] * price
-        bonus = leftover_bonus(db, uid, r["market_id"]) if b["m"]["status"] == "resolved" and price > 0 else 0.0
+            won = (r["outcome_id"] != b["m"]["resolved_outcome_id"]) if pside == "against" else (r["outcome_id"] == b["m"]["resolved_outcome_id"])
+            value = r["shares"] if won else 0.0
+        bonus = 0.0
+        if b["m"]["status"] == "resolved" and won and r["market_id"] not in bonus_credited:
+            bonus = leftover_bonus(db, uid, r["market_id"])
+            bonus_credited.add(r["market_id"])
         refund = None
         if b["m"]["status"] == "cancelled":
             refund = cents(max(db.execute("SELECT COALESCE(SUM(amount), 0) FROM trades WHERE user_id = ? AND market_id = ?",
                                           (uid, r["market_id"])).fetchone()[0], 0.0))
-        item = {"r": r, "b": b, "price": price, "value": value + bonus, "bonus": bonus, "refund": refund}
+        item = {"r": r, "b": b, "side": pside, "display_label": side_label(r["label"], pside),
+                "price": price, "value": value + bonus, "bonus": bonus, "refund": refund, "won": won}
         (active if b["m"]["status"] == "open" else settled).append(item)
     settled.sort(key=lambda i: i["b"]["m"]["resolved_at"] or "", reverse=True)
     trades = db.execute(
@@ -3746,9 +4113,13 @@ def portfolio():
             bundles[lo["market_id"]] = bundle(db, m)
         b = bundles[lo["market_id"]]
         o = next((x for x in b["outcomes"] if x["id"] == lo["outcome_id"]), None)
+        lo_side = (lo["side"] if "side" in lo.keys() else None) or "for"
+        cur_p = ((1.0 - o["price"]) if lo_side == "against" else o["price"]) if o else 0.0
         limit_orders.append({
             **dict(lo),
-            "current_price": o["price"] if o else 0.0,
+            "side": lo_side,
+            "label": side_label(lo["label"], lo_side),
+            "current_price": cur_p,
             "state": b["state"],
         })
     return render_template("portfolio.html", active=active, settled=settled, trades=trades, worth=worth,
@@ -4325,11 +4696,12 @@ def repay_loan(db, loan_id, user_id, amount=None):
         raise
 
 
-def shares_to_cover(q, b, idx, held, owed):
+def shares_to_cover(q, b, idx, held, owed, against=False):
     """The fewest shares (of `held`) whose sale pays at least `owed`, or all of them if even that isn't enough.
     Searches on the value rounded down to cents, the way a sale pays out. Returns (shares, coins)."""
+    sell_fn = lmsr.sell_against_value if against else lmsr.sell_value
     def worth(n):
-        return floor_cents(lmsr.sell_value(q, b, idx, n))
+        return floor_cents(sell_fn(q, b, idx, n))
     if worth(held) <= owed:
         return held, worth(held)
     lo, hi = 0.0, held
@@ -4342,7 +4714,7 @@ def shares_to_cover(q, b, idx, held, owed):
 def collectable_positions(db, loan, lender_id):
     """What a lender could collect on a loan in default: the borrower's bets in markets that are still open, with the
     shares it would take to cover what's owed and what those are worth now."""
-    rows = db.execute("SELECT p.outcome_id, p.shares, o.label, o.market_id FROM positions p "
+    rows = db.execute("SELECT p.outcome_id, p.side, p.shares, o.label, o.market_id FROM positions p "
                       "JOIN outcomes o ON o.id = p.outcome_id JOIN markets m ON m.id = o.market_id "
                       "WHERE p.user_id = ? AND p.shares > 0 AND m.status = 'open'", (loan["borrower_id"],)).fetchall()
     out = []
@@ -4352,23 +4724,26 @@ def collectable_positions(db, loan, lender_id):
             continue
         outs = get_outcomes(db, m["id"])
         idx = [o["id"] for o in outs].index(r["outcome_id"])
+        pside = r["side"] or "for"
         n, coins = shares_to_cover(
-            [o["shares"] for o in outs], m["b"], idx, r["shares"], loan["owed"])
+            [o["shares"] for o in outs], m["b"], idx, r["shares"], loan["owed"], against=(pside == "against"))
         if coins < 0.01:
             continue
         can_take = (trade_block_reason(db, lender_id, m["id"]) is None and late_multiplier(m) == 0
                     and overdue_block(db, lender_id) is None)
-        out.append({"outcome_id": r["outcome_id"], "market_id": m["id"], "question": m["question"],
-                    "label": r["label"], "held": r["shares"], "shares": n, "value": coins, "can_take": can_take})
+        out.append({"outcome_id": r["outcome_id"], "side": pside, "market_id": m["id"], "question": m["question"],
+                    "label": side_label(r["label"], pside), "held": r["shares"], "shares": n, "value": coins, "can_take": can_take})
     return out
 
 
-def seize_position(db, loan_id, lender_id, outcome_id, mode):
+def seize_position(db, loan_id, lender_id, outcome_id, mode, side="for"):
     """A lender collects on a loan in default from one of the borrower's bets in an open market, only up to what is
     owed. mode 'sell' sells the shares on the borrower's behalf and pays the lender the proceeds; mode 'take' hands
     the shares to the lender at their sell-now value, which comes off the debt. Returns a message for the lender."""
     if mode not in ("sell", "take"):
         raise TradeError("Choose force sell or take over.")
+    if side not in VALID_SIDES:
+        raise TradeError("Unknown side.")
     db.execute("BEGIN IMMEDIATE")
     try:
         loan = db.execute("SELECT * FROM loans WHERE id = ?", (loan_id,)).fetchone()
@@ -4387,35 +4762,35 @@ def seize_position(db, loan_id, lender_id, outcome_id, mode):
         if m is None or market_state(m) != "open":
             raise TradeError("You can only collect from bets in markets that are still open. "
                              "Anything in a closed market is paid to lenders when it resolves.")
-        pos = db.execute("SELECT * FROM positions WHERE user_id = ? AND outcome_id = ?",
-                         (borrower_id, outcome_id)).fetchone()
+        pos = db.execute("SELECT * FROM positions WHERE user_id = ? AND outcome_id = ? AND side = ?",
+                         (borrower_id, outcome_id, side)).fetchone()
         if pos is None or pos["shares"] <= EPS:
             raise TradeError("They don't hold that bet any more.")
         outs = get_outcomes(db, m["id"])
         idx = [x["id"] for x in outs].index(outcome_id)
         q = [x["shares"] for x in outs]
-        n, coins = shares_to_cover(q, m["b"], idx, pos["shares"], loan["owed"])
+        n, coins = shares_to_cover(q, m["b"], idx, pos["shares"], loan["owed"], against=(side == "against"))
         # whole hundredths of a share (rounded up, so the sale still covers what's owed), priced like any sale
         held_centi = lmsr.to_centi_shares(pos["shares"])
         n_centi = min(held_centi, max(1, math.ceil(n * lmsr.SHARES_SCALE - 1e-9)))
         n = lmsr.from_centi_shares(n_centi)
-        coins = lmsr.from_cents(lmsr.quote_sell_cents([lmsr.to_centi_shares(x) for x in q], m["b"], idx, n_centi))
+        quote_fn = lmsr.quote_sell_against_cents if side == "against" else lmsr.quote_sell_cents
+        coins = lmsr.from_cents(quote_fn([lmsr.to_centi_shares(x) for x in q], m["b"], idx, n_centi))
         if coins < 0.01:
             raise TradeError("That bet is worth less than Ⓜ0.01.")
         names = {r["id"]: r["username"] for r in db.execute(
             "SELECT id, username FROM users WHERE id IN (?, ?)", (borrower_id, lender_id))}
-        label = o["label"]
+        label = side_label(o["label"], side)
         new_shares = lmsr.from_centi_shares(held_centi - n_centi)
         new_cost = pos["cost"] * (new_shares / pos["shares"])
         if mode == "sell":
-            db.execute("UPDATE outcomes SET shares = ? WHERE id = ?",
-                       (lmsr.from_centi_shares(lmsr.to_centi_shares(outs[idx]["shares"]) - n_centi), outcome_id))
-            set_position(db, borrower_id, outcome_id, new_shares, new_cost)
+            apply_outcome_delta(db, outs, idx, side, -n_centi)
+            set_position(db, borrower_id, outcome_id, new_shares, new_cost, side=side)
             db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (coins, borrower_id))
             log_activity(db, borrower_id, "sell", coins, m,
                          f"Forced sale of {n:,.2f} shares of “{label}” to repay {names[lender_id]}")
-            db.execute("INSERT INTO trades (user_id, market_id, outcome_id, shares, amount, created_at) "
-                       "VALUES (?, ?, ?, ?, ?, ?)", (borrower_id, m["id"], outcome_id, -n, -coins, now_str()))
+            db.execute("INSERT INTO trades (user_id, market_id, outcome_id, side, shares, amount, created_at) "
+                       "VALUES (?, ?, ?, ?, ?, ?, ?)", (borrower_id, m["id"], outcome_id, side, -n, -coins, now_str()))
             snapshot_prices(db, m["id"], m["b"])
             process_limit_orders(db, m["id"])
             paid = pay_loan(db, loan, min(coins, loan["owed"]), automatic=True)
@@ -4439,16 +4814,16 @@ def seize_position(db, loan_id, lender_id, outcome_id, mode):
                 log_activity(db, m["created_by"], "earning", fee, m, f"Entry fee from {names[lender_id]}")
                 db.execute("INSERT INTO market_entries (market_id, user_id, creator_id, fee, created_at) "
                            "VALUES (?, ?, ?, ?, ?)", (m["id"], lender_id, m["created_by"], fee, now_str()))
-            mine = db.execute("SELECT * FROM positions WHERE user_id = ? AND outcome_id = ?",
-                              (lender_id, outcome_id)).fetchone()
-            set_position(db, borrower_id, outcome_id, new_shares, new_cost)
+            mine = db.execute("SELECT * FROM positions WHERE user_id = ? AND outcome_id = ? AND side = ?",
+                              (lender_id, outcome_id, side)).fetchone()
+            set_position(db, borrower_id, outcome_id, new_shares, new_cost, side=side)
             set_position(db, lender_id, outcome_id, (mine["shares"] if mine else 0.0) + n,
-                         (mine["cost"] if mine else 0.0) + coins)
+                         (mine["cost"] if mine else 0.0) + coins, side=side)
             now = now_str()
-            db.execute("INSERT INTO trades (user_id, market_id, outcome_id, shares, amount, created_at, via) "
-                       "VALUES (?, ?, ?, ?, ?, ?, 'loan')", (borrower_id, m["id"], outcome_id, -n, -coins, now))
-            db.execute("INSERT INTO trades (user_id, market_id, outcome_id, shares, amount, created_at, via) "
-                       "VALUES (?, ?, ?, ?, ?, ?, 'loan')", (lender_id, m["id"], outcome_id, n, coins, now))
+            db.execute("INSERT INTO trades (user_id, market_id, outcome_id, side, shares, amount, created_at, via) "
+                       "VALUES (?, ?, ?, ?, ?, ?, ?, 'loan')", (borrower_id, m["id"], outcome_id, side, -n, -coins, now))
+            db.execute("INSERT INTO trades (user_id, market_id, outcome_id, side, shares, amount, created_at, via) "
+                       "VALUES (?, ?, ?, ?, ?, ?, ?, 'loan')", (lender_id, m["id"], outcome_id, side, n, coins, now))
             credited = credit_loan(
                 db, loan, min(coins, loan["owed"]),
                 f"{names[lender_id]} took over {n:,.2f} shares of “{label}” (worth Ⓜ{coins:,.2f}) for your overdue loan",
@@ -4633,7 +5008,8 @@ def loan_collect(lid):
             outcome_id = int(request.form.get("outcome_id", ""))
         except ValueError:
             raise TradeError("Pick a bet to collect from.")
-        msg = seize_position(get_db(), lid, g.user["id"], outcome_id, request.form.get("mode", ""))
+        side = normalize_side(request.form.get("side")) or "for"
+        msg = seize_position(get_db(), lid, g.user["id"], outcome_id, request.form.get("mode", ""), side=side)
         loan = get_db().execute("SELECT borrower_id FROM loans WHERE id = ?", (lid,)).fetchone()
         rescore(get_db(), g.user["id"], loan["borrower_id"] if loan else None)
         rescore_credit(get_db(), g.user["id"], loan["borrower_id"] if loan else None, reason="collected from bets")

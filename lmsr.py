@@ -168,3 +168,133 @@ def max_sell_shares_to_price_centi(q_centi, b, i, target_price):
     return sc
 
 
+def _add_other(q, i, delta):
+    """Return a copy of q with `delta` added to every outcome except i."""
+    return [x + delta if k != i else x for k, x in enumerate(q)]
+
+
+def cost_for_against_shares(q, b, i, shares):
+    """Coins needed to buy `shares` AGAINST outcome i (equivalent to buying `shares` of every outcome != i)."""
+    return cost(_add_other(q, i, shares), b) - cost(q, b)
+
+
+def sell_against_value(q, b, i, shares):
+    """Coins received for selling `shares` AGAINST outcome i back to the market maker."""
+    return cost(q, b) - cost(_add_other(q, i, -shares), b)
+
+
+def shares_for_against_amount(q, b, i, amount):
+    """How many AGAINST shares of outcome i can be bought for exactly `amount` coins."""
+    if amount <= 0:
+        raise ValueError("amount must be positive")
+    if len(q) < 2:
+        raise ValueError("need at least two outcomes")
+    # Equivalent to buying equal shares of every outcome != i:
+    # exp(s/b) = 1 + (exp(amount/b) - 1) / (1 - p_i), evaluated in log space for accuracy.
+    x = amount / b
+    q_other = [v for k, v in enumerate(q) if k != i]
+    neg_log_against_p = (cost(q, b) - cost(q_other, b)) / b  # = -ln(1 - p_i)
+    a = neg_log_against_p + x + math.log(-math.expm1(-x))
+    return b * (max(a, 0.0) + math.log1p(math.exp(-abs(a))))
+
+
+def quote_buy_against_cents(q_centi, b, i, spend_cents):
+    """Fixed-point anti-arbitrage buy quote for AGAINST outcome i: returns (shares_centi, cost_cents)."""
+    if not isinstance(spend_cents, int) or spend_cents <= 0:
+        raise ValueError("spend_cents must be a positive integer")
+    q = [x / SHARES_SCALE for x in q_centi]
+    delta_q = shares_for_against_amount(q, b, i, spend_cents / CENTS_PER_COIN)
+    shares_centi = math.floor(delta_q * SHARES_SCALE)
+    if shares_centi <= 0:
+        raise ValueError("Spend amount is too small to purchase shares")
+
+    cost_cents = math.ceil(cost_for_against_shares(q, b, i, shares_centi / SHARES_SCALE) * CENTS_PER_COIN)
+    while cost_cents > spend_cents and shares_centi > 0:
+        shares_centi -= 1
+        cost_cents = (
+            math.ceil(cost_for_against_shares(q, b, i, shares_centi / SHARES_SCALE) * CENTS_PER_COIN)
+            if shares_centi > 0
+            else 0
+        )
+
+    if shares_centi <= 0 or cost_cents <= 0:
+        raise ValueError("Spend amount is too small to purchase shares")
+    return shares_centi, cost_cents
+
+
+def quote_sell_against_cents(q_centi, b, i, sell_shares_centi):
+    """Fixed-point anti-arbitrage sell quote for AGAINST outcome i: returns proceeds_cents (floored)."""
+    if not isinstance(sell_shares_centi, int) or sell_shares_centi <= 0:
+        raise ValueError("sell_shares_centi must be a positive integer")
+    q = [x / SHARES_SCALE for x in q_centi]
+    proceeds = sell_against_value(q, b, i, sell_shares_centi / SHARES_SCALE)
+    return max(0, math.floor(proceeds * CENTS_PER_COIN))
+
+
+def max_buy_against_shares_to_price_centi(q_centi, b, i, target_against_price):
+    """Maximum integer centi-shares of AGAINST outcome i buyable without pushing (1 - price_i) above target_against_price."""
+    if not (0.0 < target_against_price < 1.0):
+        raise ValueError("target_against_price must be strictly between 0 and 1")
+    q = [x / SHARES_SCALE for x in q_centi]
+    p_against = 1.0 - prices(q, b)[i]
+    if p_against >= target_against_price:
+        return 0
+    dq = b * (math.log(target_against_price / (1.0 - target_against_price)) - math.log(p_against / (1.0 - p_against)))
+    sc = max(0, math.floor(dq * SHARES_SCALE))
+    while sc > 0:
+        q2 = _add_other(q, i, sc / SHARES_SCALE)
+        if 1.0 - prices(q2, b)[i] <= target_against_price + 1e-12:
+            break
+        sc -= 1
+    return sc
+
+
+def max_sell_against_shares_to_price_centi(q_centi, b, i, target_against_price):
+    """Maximum integer centi-shares of AGAINST outcome i sellable without pushing (1 - price_i) below target_against_price."""
+    if not (0.0 < target_against_price < 1.0):
+        raise ValueError("target_against_price must be strictly between 0 and 1")
+    q = [x / SHARES_SCALE for x in q_centi]
+    p_against = 1.0 - prices(q, b)[i]
+    if p_against <= target_against_price:
+        return 0
+    dq = b * (math.log(p_against / (1.0 - p_against)) - math.log(target_against_price / (1.0 - target_against_price)))
+    max_avail = min(int(q_centi[k]) for k in range(len(q_centi)) if k != i)
+    sc = min(max_avail, max(0, math.floor(dq * SHARES_SCALE)))
+    while sc > 0:
+        q2 = _add_other(q, i, -sc / SHARES_SCALE)
+        if 1.0 - prices(q2, b)[i] >= target_against_price - 1e-12:
+            break
+        sc -= 1
+    return sc
+
+
+def sell_shares_for_proceeds_centi(q_centi, b, i, max_shares_centi, target_cents, against=False):
+    """Largest integer centi-shares in [0, max_shares_centi] whose floored sell proceeds are <= target_cents.
+    Returns (shares_centi, proceeds_cents)."""
+    if max_shares_centi <= 0 or target_cents <= 0:
+        return 0, 0
+    if against:
+        avail = min(int(q_centi[k]) for k in range(len(q_centi)) if k != i)
+        quote_fn = quote_sell_against_cents
+    else:
+        avail = int(q_centi[i])
+        quote_fn = quote_sell_cents
+    hi = min(int(max_shares_centi), avail)
+    if hi <= 0:
+        return 0, 0
+    full_proceeds = quote_fn(q_centi, b, i, hi)
+    if full_proceeds <= target_cents:
+        return hi, full_proceeds
+    lo, best_sc, best_p = 1, 0, 0
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        p = quote_fn(q_centi, b, i, mid)
+        if p <= target_cents:
+            best_sc, best_p = mid, p
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best_sc, best_p
+
+
+
