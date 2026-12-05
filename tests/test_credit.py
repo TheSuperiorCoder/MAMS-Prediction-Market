@@ -474,5 +474,5 @@ def test_limit_is_seven_times_net_worth_for_a_good_score():
     db = _fresh_db()
     bob = _user(db, "bob", balance=2000)
     detail = appmod.credit_limit_detail(db, bob)
-    assert detail["limit"] == pytest.approx(7 * 2000 * detail["multiplier"])
-    assert credit.DEFAULTS["limit_ratio"] == appmod.LOAN_CREDIT_RATIO == 7.0
+    assert detail["limit"] == pytest.approx(5 * 2000 * detail["multiplier"])
+    assert credit.DEFAULTS["limit_ratio"] == appmod.LOAN_CREDIT_RATIO == 5.0

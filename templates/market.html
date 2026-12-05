@@ -24,6 +24,19 @@
       <h1 class="question">{{ b.m.question }}</h1>
       {% if b.ou %}<div class="ou-line">Over / Under {{ b.ou.text }}{% if b.ou.result %} · Result: <b>{{ b.ou.result }}</b>{% endif %}</div>{% endif %}
       {% if b.stock %}<p class="muted small stock-rule">📈 {{ b.stock.rule }}</p>{% endif %}
+      {% if lottery_info %}
+        <p class="muted small stock-rule">
+          {% if lottery_info.draw.status == 'open' %}
+            🎟️ Weekly Lottery: <b>{{ lottery_info.sold }} / {{ lottery_info.total }}</b> tickets sold so far
+            (<b>{{ '%.1f'|format(lottery_info.pct) }}%</b> jackpot chance if drawn right now) · Pot: <b>Ⓜ{{ lottery_info.draw.pot|money }}</b> ·
+            <a href="{{ url_for('lottery') }}">View Lottery →</a>
+          {% else %}
+            🎟️ Weekly Lottery drawn: winning number <b>{{ lottery_info.code }}</b>
+            ({% if lottery_info.draw.winner_name %}Jackpot won by <b>{{ lottery_info.draw.winner_name }}</b>{% else %}No jackpot winner — rolled over{% endif %}) ·
+            <a href="{{ url_for('lottery') }}#last-week">View draw →</a>
+          {% endif %}
+        </p>
+      {% endif %}
 
       {% if b.binary and live_prices %}
         <div class="head-chance">
@@ -62,7 +75,10 @@
               <div class="outcome-name"><i class="dot" style="background: {{ ocolor(b, loop.index0) }}"></i><span>{{ o.label }}</span></div>
               <div class="outcome-pct"><strong>{{ o.price|pct }}</strong>{{ delta(trend, loop.index0) }}</div>
               {% if b.state == 'open' %}
-                <button type="button" class="price-btn yes" data-pick="{{ o.id }}">Buy <b>{{ o.price|cents_label }}</b></button>
+                <div class="outcome-actions">
+                  <button type="button" class="price-btn yes" data-pick="{{ o.id }}" data-pick-side="for">Buy <b>{{ o.price|cents_label }}</b></button>
+                  <button type="button" class="price-btn no" data-pick="{{ o.id }}" data-pick-side="against">Against <b>{{ (1 - o.price)|cents_label }}</b></button>
+                </div>
               {% else %}<span></span>{% endif %}
             </div>
           {% endfor %}
@@ -108,7 +124,7 @@
         {% for p in my_positions %}
           {% set profit = p.value - p.cost %}
           <tr>
-            <td data-label="Outcome"><strong>{{ p.outcome.label }}</strong>{% if p.outcome.id == b.m.resolved_outcome_id %} <span class="up">✓</span>{% endif %}</td>
+            <td data-label="Outcome"><strong>{{ p.display_label }}</strong>{% if p.won %} <span class="up">✓</span>{% endif %}</td>
             <td class="num" data-label="Shares">{{ p.shares|money }}</td>
             <td class="num" data-label="Spent">Ⓜ{{ p.cost|money }}</td>
             <td class="num" data-label="Paid out">Ⓜ{{ p.value|money }}
@@ -122,7 +138,7 @@
         <tbody>
         {% for p in my_positions %}
           <tr>
-            <td data-label="Outcome"><strong>{{ p.outcome.label }}</strong></td>
+            <td data-label="Outcome"><strong>{{ p.display_label }}</strong></td>
             <td class="num" data-label="Shares">{{ p.shares|money }}</td>
             <td class="num" data-label="Spent">Ⓜ{{ p.cost|money }}</td>
             <td class="num {{ 'up' if p.value >= p.cost else 'down' }}" data-label="Sell value">Ⓜ{{ p.value|money }}</td>
@@ -149,11 +165,11 @@
               {% if t.user_id == b.m.created_by %}<span class="tag pill" title="Wrote this market">creator</span>{% endif %}
               {% if t.via == 'loan' %}{% if t.shares > 0 %}<span class="buy">took over</span>{% else %}<span class="sell">handed over</span>{% endif %}
               {% elif t.shares > 0 %}<span class="buy">bought</span>{% else %}<span class="sell">sold</span>{% endif %}
-              {{ t.shares|abs|money }} × {{ t.label }} <span class="trade-when">· {% if t.via == 'loan' %}overdue loan · {% elif t.via == 'limit' %}limit order · {% endif %}{{ t.created_at|ago }}</span></span>
+              {{ t.shares|abs|money }} × {% if t.side == 'against' %}Against {% endif %}{{ t.label }} <span class="trade-when">· {% if t.via == 'loan' %}overdue loan · {% elif t.via == 'limit' %}limit order · {% endif %}{{ t.created_at|ago }}</span></span>
             <span class="trade-amt">Ⓜ{{ t.amount|abs|money }}
               {% if user and user.is_admin and b.m.status == 'open' and t.shares > 0 and not t.via %}
               <form method="post" action="{{ url_for('admin_cancel_trade', tid=t.id) }}" class="inline"
-                    data-confirm="{{ t.username }} gets back the Ⓜ{{ t.amount|money }} they paid, and the {{ t.shares|money }} shares of “{{ t.label }}” are removed from the market."
+                    data-confirm="{{ t.username }} gets back the Ⓜ{{ t.amount|money }} they paid, and the {{ t.shares|money }} shares of “{% if t.side == 'against' %}Against {% endif %}{{ t.label }}” are removed from the market."
                     data-confirm-title="Cancel this purchase?" data-confirm-label="Cancel &amp; refund">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <button class="btn btn-small btn-ghost" title="Admin: cancel this purchase and refund it">Cancel</button>
@@ -229,12 +245,19 @@
             data-market="{{ b.m.id }}" data-quote="{{ url_for('quote') }}" data-entry-fee="{{ my_entry_fee }}" data-late-t="{{ late_t }}" data-snipe-rate="{{ LATE_SNIPE_RATE }}">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <input type="hidden" name="action" value="buy">
+        <input type="hidden" name="side" value="for">
         <input type="hidden" name="order_type" value="market">
         <input type="hidden" name="min_out" id="min-out" value="">
         <div class="seg" data-seg="action">
           <button type="button" data-action="buy" class="active" aria-pressed="true">Buy</button>
           <button type="button" data-action="sell" aria-pressed="false">Sell</button>
         </div>
+        {% if not b.binary %}
+        <div class="seg" data-seg="side">
+          <button type="button" data-side="for" class="active" aria-pressed="true">For</button>
+          <button type="button" data-side="against" aria-pressed="false">Against</button>
+        </div>
+        {% endif %}
         <div class="order-type-row">
           <div class="seg order-type-seg" data-seg="order-type">
             <button type="button" data-order-type="market" class="active" aria-pressed="true">Market</button>
@@ -251,11 +274,13 @@
         {% set chosen = pick or b.outcomes[0].id %}
         <div class="outcome-pick {{ 'binary' if b.binary }}" role="radiogroup" aria-label="Outcome">
           {% for o in b.outcomes %}
-            {% set held = (my_positions|selectattr('outcome.id', 'equalto', o.id)|map(attribute='shares')|first) or 0 %}
-            {% set paid = (my_positions|selectattr('outcome.id', 'equalto', o.id)|map(attribute='cost')|first) or 0 %}
+            {% set held = (my_positions|selectattr('outcome.id', 'equalto', o.id)|selectattr('side', 'equalto', 'for')|map(attribute='shares')|first) or 0 %}
+            {% set paid = (my_positions|selectattr('outcome.id', 'equalto', o.id)|selectattr('side', 'equalto', 'for')|map(attribute='cost')|first) or 0 %}
+            {% set held_against = (my_positions|selectattr('outcome.id', 'equalto', o.id)|selectattr('side', 'equalto', 'against')|map(attribute='shares')|first) or 0 %}
+            {% set paid_against = (my_positions|selectattr('outcome.id', 'equalto', o.id)|selectattr('side', 'equalto', 'against')|map(attribute='cost')|first) or 0 %}
             <label>
-              <input type="radio" name="outcome_id" value="{{ o.id }}" data-held="{{ held }}" data-paid="{{ paid }}" data-price="{{ o.price }}" data-label="{{ o.label }}" {{ 'checked' if o.id == chosen }}>
-              <span><i style="background: {{ ocolor(b, loop.index0) }}"></i>{{ o.label }}<b>{% if b.binary %}{{ (o.price * 100)|round|int }}¢{% else %}Ⓜ{{ '%.2f'|format(o.price) }}{% endif %}</b></span>
+              <input type="radio" name="outcome_id" value="{{ o.id }}" data-held="{{ held }}" data-paid="{{ paid }}" data-held-against="{{ held_against }}" data-paid-against="{{ paid_against }}" data-price="{{ o.price }}" data-label="{{ o.label }}" {{ 'checked' if o.id == chosen }}>
+              <span><i style="background: {{ ocolor(b, loop.index0) }}"></i>{{ o.label }}<b data-opt-price>{% if b.binary %}{{ (o.price * 100)|round|int }}¢{% else %}Ⓜ{{ '%.2f'|format(o.price) }}{% endif %}</b></span>
             </label>
           {% endfor %}
         </div>

@@ -56,9 +56,10 @@ CREATE TABLE IF NOT EXISTS outcomes (
 CREATE TABLE IF NOT EXISTS positions (
     user_id    INTEGER NOT NULL REFERENCES users(id),
     outcome_id INTEGER NOT NULL REFERENCES outcomes(id),
+    side       TEXT NOT NULL DEFAULT 'for',     -- for | against
     shares     REAL NOT NULL DEFAULT 0,
     cost       REAL NOT NULL DEFAULT 0,
-    PRIMARY KEY (user_id, outcome_id)
+    PRIMARY KEY (user_id, outcome_id, side)
 );
 
 -- shares > 0 for a buy, < 0 for a sell. amount = coins spent (negative when received).
@@ -67,6 +68,7 @@ CREATE TABLE IF NOT EXISTS trades (
     user_id    INTEGER NOT NULL REFERENCES users(id),
     market_id  INTEGER NOT NULL REFERENCES markets(id),
     outcome_id INTEGER NOT NULL REFERENCES outcomes(id),
+    side       TEXT NOT NULL DEFAULT 'for',     -- for | against
     shares     REAL NOT NULL,
     amount     REAL NOT NULL,
     created_at TEXT NOT NULL
@@ -363,6 +365,7 @@ CREATE TABLE IF NOT EXISTS limit_orders (
     user_id     INTEGER NOT NULL REFERENCES users(id),
     market_id   INTEGER NOT NULL REFERENCES markets(id),
     outcome_id  INTEGER NOT NULL REFERENCES outcomes(id),
+    side        TEXT NOT NULL DEFAULT 'for',    -- for | against
     action      TEXT NOT NULL,                  -- buy | sell
     limit_price REAL NOT NULL,                  -- target probability (0.01..0.99)
     amount      REAL NOT NULL,                  -- original coins (buy) or shares (sell)
@@ -373,4 +376,40 @@ CREATE TABLE IF NOT EXISTS limit_orders (
 );
 CREATE INDEX IF NOT EXISTS idx_limit_orders_market ON limit_orders(market_id, status);
 CREATE INDEX IF NOT EXISTS idx_limit_orders_user ON limit_orders(user_id, status);
+
+-- Weekly lottery draws (every Friday at 2:45 PM school time). Each ticket is a globally unique
+-- ordered triple of 3 distinct digits from 1..8 (336 total codes per week).
+CREATE TABLE IF NOT EXISTS lottery_draws (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    opens_at      TEXT NOT NULL,
+    draws_at      TEXT NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'open',    -- open | drawn
+    pot           REAL NOT NULL DEFAULT 2000,
+    ticket_sales  REAL NOT NULL DEFAULT 0,
+    fee_inflows   REAL NOT NULL DEFAULT 0,
+    admin_adjust  REAL NOT NULL DEFAULT 0,
+    winning_code  TEXT,                            -- e.g. '472', revealed when drawn
+    jackpot_paid  REAL NOT NULL DEFAULT 0,
+    other_paid    REAL NOT NULL DEFAULT 0,
+    winner_name   TEXT NOT NULL DEFAULT '',
+    market_id     INTEGER REFERENCES markets(id),
+    drawn_at      TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_lottery_draws_status ON lottery_draws(status, draws_at);
+
+CREATE TABLE IF NOT EXISTS lottery_tickets (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    draw_id    INTEGER NOT NULL REFERENCES lottery_draws(id),
+    user_id    INTEGER NOT NULL REFERENCES users(id),
+    code       TEXT NOT NULL,                      -- 3 distinct digits from 1..8, e.g. '472'
+    price      REAL NOT NULL DEFAULT 100,
+    status     TEXT NOT NULL DEFAULT 'open',       -- open | drawn | cancelled
+    tier       TEXT NOT NULL DEFAULT '',           -- '' | none | match100 | match1000 | jackpot
+    payout     REAL NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_lottery_ticket_unique ON lottery_tickets(draw_id, code) WHERE status != 'cancelled';
+CREATE INDEX IF NOT EXISTS idx_lottery_tickets_draw ON lottery_tickets(draw_id, status);
+CREATE INDEX IF NOT EXISTS idx_lottery_tickets_user ON lottery_tickets(user_id, draw_id);
+
 

@@ -1,0 +1,275 @@
+{% extends "base.html" %}
+{% block title %}Weekly Lottery · MAMS Prediction Market{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Weekly Lottery</h1>
+    <p class="muted">3 distinct numbers from 1–8 (336 globally unique tickets/week). Draws every Friday at 2:45 PM.</p>
+  </div>
+  <a class="btn btn-small btn-ghost" href="{{ url_for('balance_history') }}">Balance history →</a>
+</div>
+
+<div class="card lottery-hero">
+  <div class="lottery-hero-top">
+    <div>
+      <span class="muted small">Current pot (Jackpot min Ⓜ{{ LOTTERY_DEFAULT_POT|int|money|replace('.00', '') }})</span>
+      <div class="lottery-pot">Ⓜ{{ draw.pot|money }}</div>
+      <div class="muted small">
+        Draws <b>{{ draw.draws_at|when }}</b> ({{ draw.draws_at|until }})
+        · {% if remaining > 0 %}<b>{{ remaining }}</b> of {{ total_codes }} tickets left{% else %}<b class="down">Sold out for this week</b>{% endif %}
+      </div>
+    </div>
+    <div class="lottery-secret">
+      <span class="muted small">This week's winning number</span>
+      <div class="lottery-balls">
+        <span class="ball mystery">?</span>
+        <span class="ball mystery">?</span>
+        <span class="ball mystery">?</span>
+      </div>
+      <span class="muted small">Revealed Friday 2:45 PM</span>
+    </div>
+  </div>
+  <div class="lottery-meta">
+    <span>Tickets sold: <b>{{ sold }}</b> (Ⓜ{{ draw.ticket_sales|money }})</span>
+    <span>LMSR &amp; late fees: <b>Ⓜ{{ draw.fee_inflows|money }}</b></span>
+    {% if draw.admin_adjust %}<span>Admin adjustments: <b>{{ draw.admin_adjust|signed_money }}</b></span>{% endif %}
+    {% if draw.market_id %}<span><a href="{{ url_for('market', mid=draw.market_id) }}">Bet on whether the jackpot is won this week →</a></span>{% endif %}
+  </div>
+  <div class="lottery-prizes">
+    <div><span class="tag">Jackpot</span> <b>All 3 in exact order</b> → remaining pot or Ⓜ{{ LOTTERY_DEFAULT_POT|int }} (whichever is greater)</div>
+    <div><span class="tag">Ⓜ{{ LOTTERY_PRIZE_3_BOX|int }}</span> <b>All 3 right, wrong order</b></div>
+    <div><span class="tag">Ⓜ{{ LOTTERY_PRIZE_SMALL|int }}</span> <b>Any 2 in any order</b>, or <b>1 in the exact right spot</b></div>
+  </div>
+</div>
+
+<div class="lottery-grid">
+  <div class="card">
+    <h2>Buy tickets <span class="muted small">Ⓜ{{ LOTTERY_TICKET_PRICE|int }} each</span></h2>
+    {% if not user %}
+      <p class="muted">Log in to buy weekly lottery tickets.</p>
+      <a class="btn" href="{{ url_for('login', next=url_for('lottery')) }}">Log in</a>
+    {% elif overdue_message %}
+      <p class="muted">{{ overdue_message }}</p>
+    {% elif remaining <= 0 %}
+      <p class="muted">All {{ total_codes }} unique tickets for this week have been sold. Check back after Friday's 2:45 PM draw!</p>
+    {% else %}
+      <p class="muted small">
+        You hold <b>{{ my_tickets|length }}</b> of your {{ LOTTERY_MAX_PER_USER }}-ticket weekly limit.
+        Own cash available (excluding loans): <b>Ⓜ{{ my_own_cash|money }}</b>.
+        Each open ticket counts as <b>Ⓜ{{ LOTTERY_TICKET_BOOK_VALUE|int }}</b> on the leaderboard until drawn.
+      </p>
+      <form method="post" action="{{ url_for('lottery_buy') }}" class="stack" data-lottery-form data-price="{{ LOTTERY_TICKET_PRICE }}" data-max="{{ max_buy_now }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="field">
+          <label for="ticket-count">Number of tickets (max {{ max_buy_now }})</label>
+          <div class="amount-box">
+            <input id="ticket-count" type="number" name="count" min="1" max="{{ max_buy_now if max_buy_now > 0 else 1 }}" value="{{ 1 if max_buy_now > 0 else 0 }}" {% if max_buy_now <= 0 %}disabled{% endif %} required>
+            <button type="button" class="btn btn-small btn-ghost" data-lottery-max {% if max_buy_now <= 0 %}disabled{% endif %}>Max</button>
+          </div>
+        </div>
+        <div class="quick" id="lottery-quick">
+          <button type="button" data-lottery-add="1" {% if max_buy_now <= 0 %}disabled{% endif %}>+1</button>
+          <button type="button" data-lottery-add="5" {% if max_buy_now <= 0 %}disabled{% endif %}>+5</button>
+          <button type="button" data-lottery-add="10" {% if max_buy_now <= 0 %}disabled{% endif %}>+10</button>
+        </div>
+        <button class="btn btn-block btn-buy lottery-buy-btn" id="lottery-buy-btn" {% if max_buy_now <= 0 %}disabled{% endif %}>Buy 1 random ticket · Ⓜ{{ LOTTERY_TICKET_PRICE|int }}</button>
+      </form>
+    {% endif %}
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <h2>Your tickets this week <span class="muted small">{{ my_tickets|length }}</span></h2>
+      {% if user and my_tickets|length > 1 %}
+      <form method="post" action="{{ url_for('lottery_sell_bulk') }}"
+            data-confirm="Sell all {{ my_tickets|length }} of your open lottery tickets back for Ⓜ{{ (my_tickets|length * LOTTERY_TICKET_BOOK_VALUE)|money }}?"
+            data-confirm-title="Sell all lottery tickets?" data-confirm-label="Sell all (Ⓜ{{ (my_tickets|length * LOTTERY_TICKET_BOOK_VALUE)|int }})">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <input type="hidden" name="mode" value="all">
+        <button class="btn btn-small btn-danger">Sell all (Ⓜ{{ (my_tickets|length * LOTTERY_TICKET_BOOK_VALUE)|int }})</button>
+      </form>
+      {% endif %}
+    </div>
+    {% if not user %}
+      <p class="muted">Log in to see your tickets.</p>
+    {% elif my_tickets %}
+      {% if my_tickets|length > 1 %}
+      <form id="bulk-sell-form" method="post" action="{{ url_for('lottery_sell_bulk') }}" class="row" style="margin-bottom: 10px; align-items: center; gap: 10px;" data-bulk-sell-form data-sell-price="{{ LOTTERY_TICKET_BOOK_VALUE }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <label class="small muted" style="display: inline-flex; align-items: center; gap: 6px; cursor: pointer;">
+          <input type="checkbox" data-bulk-select-all> Select all
+        </label>
+        <button class="btn btn-small btn-ghost" data-bulk-sell-btn disabled>Sell selected</button>
+      </form>
+      {% endif %}
+      <div class="ticket-list">
+        {% for t in my_tickets %}
+          <div class="ticket-chip">
+            {% if my_tickets|length > 1 %}
+              <input type="checkbox" name="ticket_ids" value="{{ t.id }}" form="bulk-sell-form" aria-label="Select ticket {{ fmt_code(t.code) }}">
+            {% endif %}
+            <div class="lottery-balls sm">
+              {% for ch in t.code %}<span class="ball">{{ ch }}</span>{% endfor %}
+            </div>
+            <span class="muted small">#{{ t.id }} · {{ t.created_at|ago }}</span>
+            <form method="post" action="{{ url_for('lottery_sell_ticket', tid=t.id) }}" class="inline"
+                  data-confirm="Sell ticket {{ fmt_code(t.code) }} back for Ⓜ{{ LOTTERY_TICKET_BOOK_VALUE|int }}?"
+                  data-confirm-title="Sell lottery ticket?" data-confirm-label="Sell for Ⓜ{{ LOTTERY_TICKET_BOOK_VALUE|int }}">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <button class="btn btn-small btn-ghost">Sell Ⓜ{{ LOTTERY_TICKET_BOOK_VALUE|int }}</button>
+            </form>
+          </div>
+        {% endfor %}
+      </div>
+    {% else %}
+      <p class="muted">You haven't bought any tickets for this week's draw yet.</p>
+    {% endif %}
+  </div>
+</div>
+
+{% if last_draw %}
+<div class="card" id="last-week">
+  <div class="card-head">
+    <h2>Last week's draw <span class="muted small">{{ last_draw.drawn_at|when }}</span></h2>
+    {% if last_draw.winner_name %}
+      <span class="status status-approved">Jackpot won by {{ last_draw.winner_name }} (Ⓜ{{ last_draw.jackpot_paid|money }})</span>
+    {% else %}
+      <span class="status status-pending">No jackpot winner — pot rolled over</span>
+    {% endif %}
+  </div>
+  <div class="lottery-last-top">
+    <div>
+      <span class="muted small">Winning number</span>
+      <div class="lottery-balls">
+        {% for ch in last_draw.winning_code %}<span class="ball win">{{ ch }}</span>{% endfor %}
+      </div>
+    </div>
+    <div class="muted small">
+      Pot at draw: <b>Ⓜ{{ last_draw.pot|money }}</b>
+      · Jackpot paid: <b>Ⓜ{{ last_draw.jackpot_paid|money }}</b>
+      · Other prizes paid: <b>Ⓜ{{ last_draw.other_paid|money }}</b>
+    </div>
+  </div>
+
+  {% if user %}
+  <h3 style="margin-top: 18px;">Your results from last week <span class="muted small">{{ last_my_tickets|length }}</span></h3>
+  {% if last_my_tickets %}
+    <div class="ticket-list">
+      {% for t in last_my_tickets %}
+        <div class="ticket-chip {{ 'won' if t.payout > 0 }}">
+          <div class="lottery-balls sm">
+            {% for ch in t.code %}
+              {% set exact = (ch == last_draw.winning_code[loop.index0]) %}
+              {% set in_set = (ch in last_draw.winning_code) %}
+              <span class="ball {{ 'exact' if exact else ('present' if in_set else '') }}">{{ ch }}</span>
+            {% endfor %}
+          </div>
+          {% if t.tier == 'jackpot' %}<b class="up">JACKPOT +Ⓜ{{ t.payout|money }}</b>
+          {% elif t.payout > 0 %}<b class="up">Won Ⓜ{{ t.payout|money }}</b>
+          {% else %}<span class="muted small">No prize</span>{% endif %}
+        </div>
+      {% endfor %}
+    </div>
+  {% else %}
+    <p class="muted small">You didn't hold any tickets in last week's draw.</p>
+  {% endif %}
+  {% endif %}
+
+  {% if last_winners %}
+  <h3 style="margin-top: 18px;">Winners</h3>
+  <div class="table-scroll">
+    <table class="table">
+      <thead><tr><th>Player</th><th>Ticket</th><th>Tier</th><th class="num">Payout</th></tr></thead>
+      <tbody>
+      {% for w in last_winners %}
+        <tr>
+          <td><strong>{{ w.username }}</strong></td>
+          <td>{{ fmt_code(w.code) }}</td>
+          <td>{% if w.tier == 'jackpot' %}<span class="status status-approved">Jackpot</span>{% elif w.tier == 'match1000' %}All 3 (any order){% else %}2 match / 1 exact{% endif %}</td>
+          <td class="num up"><b>+Ⓜ{{ w.payout|money }}</b></td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</div>
+{% endif %}
+
+{% if past_draws|length > 1 %}
+<div class="card">
+  <h2>Previous draws</h2>
+  <div class="table-scroll">
+    <table class="table">
+      <thead><tr><th>Drawn</th><th>Winning number</th><th class="num">Pot</th><th class="num">Paid out</th><th>Jackpot winner</th></tr></thead>
+      <tbody>
+      {% for d in past_draws %}
+        <tr>
+          <td>{{ d.drawn_at|when }}</td>
+          <td><b>{{ fmt_code(d.winning_code) }}</b></td>
+          <td class="num">Ⓜ{{ d.pot|money }}</td>
+          <td class="num">Ⓜ{{ (d.jackpot_paid + d.other_paid)|money }}</td>
+          <td>{% if d.winner_name %}<b class="up">{{ d.winner_name }}</b>{% else %}<span class="muted">Rolled over</span>{% endif %}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endif %}
+
+{% if user and user.is_admin %}
+<div class="card admin-card" id="admin-lottery">
+  <div class="card-head">
+    <h2>Admin: Lottery controls</h2>
+    <form method="post" action="{{ url_for('admin_lottery_draw') }}"
+          data-confirm="Evaluate this week's lottery draw right now (pot Ⓜ{{ draw.pot|money }}, {{ sold }} open ticket(s)) and open next week's draw?"
+          data-confirm-title="Draw lottery early?" data-confirm-label="Draw now">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <button class="btn btn-small btn-buy">Draw early now</button>
+    </form>
+  </div>
+  <form method="post" action="{{ url_for('admin_lottery_adjust') }}" class="row" style="align-items: flex-end; margin-bottom: 18px;">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <div class="stack">
+      <label for="pot-adj">Boost or subtract pot (Ⓜ, negative to remove)</label>
+      <input id="pot-adj" type="number" name="amount" step="0.01" placeholder="e.g. 500 or -500" required style="width: 12rem;">
+    </div>
+    <div class="stack" style="flex: 1; min-width: 160px;">
+      <label for="pot-reason">Reason (optional)</label>
+      <input id="pot-reason" type="text" name="reason" maxlength="200" placeholder="e.g. Snow day bonus boost">
+    </div>
+    <button class="btn">Adjust pot</button>
+  </form>
+
+  <h3>Open tickets this week <span class="muted small">{{ admin_tickets|length }}</span></h3>
+  {% if admin_tickets %}
+  <div class="table-scroll">
+    <table class="table">
+      <thead><tr><th>ID</th><th>Player</th><th>Numbers</th><th>Bought</th><th></th></tr></thead>
+      <tbody>
+      {% for t in admin_tickets %}
+        <tr>
+          <td>#{{ t.id }}</td>
+          <td><strong>{{ t.username }}</strong></td>
+          <td><b>{{ fmt_code(t.code) }}</b></td>
+          <td class="muted small">{{ t.created_at|ago }}</td>
+          <td class="num">
+            <form method="post" action="{{ url_for('admin_lottery_cancel_ticket', tid=t.id) }}"
+                  data-confirm="Cancel {{ t.username }}'s ticket ({{ fmt_code(t.code) }}), refund Ⓜ{{ t.price|money }}, and remove Ⓜ{{ t.price|money }} from the pot?"
+                  data-confirm-title="Cancel lottery ticket?" data-confirm-label="Cancel &amp; refund">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <button class="btn btn-small btn-ghost">Cancel &amp; refund</button>
+            </form>
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+    <p class="muted small">No open tickets in this week's draw yet.</p>
+  {% endif %}
+</div>
+{% endif %}
+{% endblock %}

@@ -218,6 +218,7 @@ function drawChart(el, history, allLabels, endTime, lines, tz, colors) {
 function setupTradeForm(form) {
   if (!form) return;
   const actionInput = form.querySelector('input[name=action]');
+  const sideInput = form.querySelector('input[name=side]');
   const orderTypeInput = form.querySelector('input[name=order_type]');
   const limitField = form.querySelector('#limit-pct-field');
   const limitInput = form.querySelector('#limit-pct');
@@ -243,9 +244,15 @@ function setupTradeForm(form) {
 
   const selected = () => form.querySelector('input[name=outcome_id]:checked');
   const outcomeName = () => selected().dataset.label;
-  const currentPrice = () => parseFloat(selected().dataset.price) || 0;
-  const held = () => parseFloat(selected().dataset.held) || 0;
-  const paid = () => parseFloat(selected().dataset.paid) || 0;  // what you spent on the shares you still hold
+  const side = () => (sideInput && sideInput.value) || 'for';
+  const isAgainst = () => side() === 'against';
+  const displayName = () => isAgainst() ? `Against ${outcomeName()}` : outcomeName();
+  const oppDisplayName = () => isAgainst() ? outcomeName() : `Against ${outcomeName()}`;
+  const rawPrice = () => parseFloat(selected().dataset.price) || 0;
+  const currentPrice = () => isAgainst() ? Math.max(0, 1 - rawPrice()) : rawPrice();
+  const held = () => parseFloat(isAgainst() ? selected().dataset.heldAgainst : selected().dataset.held) || 0;
+  const paid = () => parseFloat(isAgainst() ? selected().dataset.paidAgainst : selected().dataset.paid) || 0;
+  const oppHeld = () => parseFloat(isAgainst() ? selected().dataset.held : selected().dataset.heldAgainst) || 0;
   const row = (label, value, cls = '') => `<div class="${cls}"><span>${label}</span><b>${value}</b></div>`;
   // a headline figure that counts up from the previous quote's value
   const big = (key, n, sub = '') => `<span class="win-val"><b data-tween="${key}" data-v="${n}">${money(n)}</b>${sub}</span>`;
@@ -254,8 +261,18 @@ function setupTradeForm(form) {
   const isBuy = () => actionInput.value === 'buy';
   const isLimit = () => orderTypeInput && orderTypeInput.value === 'limit';
   const defaultButton = () => isLimit()
-    ? `Place limit ${isBuy() ? 'buy' : 'sell'} for “${outcomeName()}”`
-    : `${isBuy() ? 'Buy' : 'Sell'} “${outcomeName()}”`;
+    ? `Place limit ${isBuy() ? 'buy' : 'sell'} for “${displayName()}”`
+    : `${isBuy() ? (isAgainst() ? 'Bet against' : 'Buy') : 'Sell'} “${isBuy() && isAgainst() ? outcomeName() : displayName()}”`;
+
+  function updateOptionPrices() {
+    if (form.querySelector('.outcome-pick.binary')) return;
+    form.querySelectorAll('input[name=outcome_id]').forEach(r => {
+      const p = parseFloat(r.dataset.price) || 0;
+      const shownP = isAgainst() ? Math.max(0, 1 - p) : p;
+      const b = r.parentElement.querySelector('[data-opt-price]');
+      if (b) b.textContent = `Ⓜ${shownP.toFixed(2)}`;
+    });
+  }
 
   function updateLimitHint() {
     if (!limitHint || !isLimit()) return;
@@ -263,8 +280,8 @@ function setupTradeForm(form) {
     const pct = parseFloat(limitInput.value);
     const targetTxt = (pct >= 1 && pct <= 99) ? `${pct}%` : 'your target %';
     limitHint.textContent = isBuy()
-      ? `Activates when “${outcomeName()}” is at or below ${targetTxt} (now ${curPct}%).`
-      : `Activates when “${outcomeName()}” is at or above ${targetTxt} (now ${curPct}%).`;
+      ? `Activates when “${displayName()}” is at or below ${targetTxt} (now ${curPct}%).`
+      : `Activates when “${displayName()}” is at or above ${targetTxt} (now ${curPct}%).`;
   }
 
   function renderLimitPreview() {
@@ -291,17 +308,21 @@ function setupTradeForm(form) {
     const pTarget = pct / 100;
     const curP = currentPrice();
     const immediate = isBuy() ? curP <= pTarget + 1e-9 : curP >= pTarget - 1e-9;
-    const name = outcomeName();
+    const name = displayName();
     const pctStr = `${Math.round(pct * 10) / 10}%`;
     if (isBuy()) {
       const minShares = v / pTarget;
-      const warn = v + entryFee > balance
+      const unwindNote = oppHeld() > 0
+        ? row('Unwinds first', `Sells your “${escapeHtml(oppDisplayName())}” shares before buying “${escapeHtml(name)}”`)
+        : '';
+      const warn = v + entryFee > balance && oppHeld() <= 0
         ? `<div class="down"><span>Balance note</span><b>Current balance (${money(balance)}) is lower; will only fill what you can afford.</b></div>`
         : '';
       setPreview(
         row('Order type', immediate ? 'Limit buy (fills now up to limit)' : 'Limit buy (open until triggered)') +
         row('Trigger price', `≤ ${pctStr} (now ${Math.round(curP * 100)}%)`) +
         row('Max spend', money(v)) +
+        unwindNote +
         (entryFee ? row('Entry fee (on first fill)', money(entryFee)) : '') +
         row('Min shares at limit', `${fmt(minShares)} shares`) +
         row('Spendable balance', 'Unchanged until triggered') +
@@ -325,6 +346,7 @@ function setupTradeForm(form) {
   }
 
   function refresh() {
+    updateOptionPrices();
     valueLabel.textContent = isBuy() ? 'Amount to spend' : `Shares to sell (you own ${fmt(held())})`;
     prefix.hidden = !isBuy();
     valueInput.placeholder = isBuy() ? '0' : '0 shares';
@@ -337,8 +359,8 @@ function setupTradeForm(form) {
       }
     }
     submit.textContent = defaultButton();
-    // the button takes the colour of what you're doing: buying Yes (or any outcome) is green, buying No or selling is crimson
-    const buyingNo = isBuy() && form.querySelector('.outcome-pick.binary') && selected() === form.querySelectorAll('input[name=outcome_id]')[1];
+    // the button takes the colour of what you're doing: buying For/Yes is green; buying No/Against or selling is crimson
+    const buyingNo = isBuy() && (isAgainst() || (form.querySelector('.outcome-pick.binary') && selected() === form.querySelectorAll('input[name=outcome_id]')[1]));
     submit.classList.toggle('btn-buy', isBuy() && !buyingNo);
     submit.classList.toggle('btn-sell', !isBuy() || !!buyingNo);
     if (isLimit()) renderLimitPreview();
@@ -360,8 +382,8 @@ function setupTradeForm(form) {
   }
   const clearShown = () => { for (const k in shown) delete shown[k]; };
 
-  // A quote is only valid for the exact outcome|action|amount it was fetched for.
-  const keyFor = v => `${selected().value}|${actionInput.value}|${v}`;
+  // A quote is only valid for the exact outcome|action|side|amount it was fetched for.
+  const keyFor = v => `${selected().value}|${actionInput.value}|${side()}|${v}`;
   const floor6 = n => Math.floor(n * 1e6) / 1e6;
   const floor2 = n => Math.floor(n * 100) / 100;
   const round2 = n => Math.round(n * 100) / 100;
@@ -369,7 +391,7 @@ function setupTradeForm(form) {
   // Buying pushes P up from the current price, so the first part is largest at the current price and the second
   // is at most snipeRate x T (P < 1). Using both bounds leaves enough room for the fee.
   const maxBuy = () => {
-    const p = parseFloat(selected().dataset.price) || 0;
+    const p = currentPrice();
     const rate = Math.max(0.07 * lateT * (1 - p), snipeRate * lateT);
     return Math.max(0, floor2((balance - entryFee) / (1 + rate)));
   };
@@ -383,7 +405,7 @@ function setupTradeForm(form) {
     const v = parseFloat(valueInput.value);
     if (!isBuy() && held() <= 0) {
       quoted = null; clearShown();
-      setPreview(`<span class="muted">You don't own any “${escapeHtml(outcomeName())}” shares to sell.</span>`, false);
+      setPreview(`<span class="muted">You don't own any “${escapeHtml(displayName())}” shares to sell.</span>`, false);
       return;
     }
     if (!(v > 0)) {
@@ -392,41 +414,70 @@ function setupTradeForm(form) {
       return;
     }
     const key = keyFor(v);
-    // Same outcome and action, new amount: keep the old numbers on screen but dim them until the new quote lands.
-    const sameKind = quoted && quoted.key.split('|').slice(0, 2).join('|') === key.split('|').slice(0, 2).join('|');
+    // Same outcome, action and side, new amount: keep the old numbers on screen but dim them until the new quote lands.
+    const sameKind = quoted && quoted.key.split('|').slice(0, 3).join('|') === key.split('|').slice(0, 3).join('|');
     if (!sameKind) { preview.innerHTML = '<span class="muted">Getting a quote…</span>'; quoted = null; clearShown(); }
     preview.classList.toggle('stale', !!sameKind);
     submit.disabled = true;
     timer = setTimeout(async () => {
       ctrl = new AbortController();
-      const params = new URLSearchParams({ market: form.dataset.market, outcome: selected().value, action: actionInput.value, value: v });
+      const params = new URLSearchParams({ market: form.dataset.market, outcome: selected().value, action: actionInput.value, side: side(), value: v });
       try {
         const res = await (await fetch(`${form.dataset.quote}?${params}`, { signal: ctrl.signal })).json();
         if (isLimit() || keyFor(parseFloat(valueInput.value)) !== key) return;  // the input moved on while we waited
         preview.classList.remove('stale');
         if (!res.ok) { quoted = null; clearShown(); setPreview(`<span class="down">${escapeHtml(res.error || 'Can\'t quote that trade.')}</span>`, false); return; }
         quoted = { key };
-        minOut.value = floor6((isBuy() ? res.shares : res.coins) * 0.98);  // refuse if the price moves >2% against you
+        const metricOut = isBuy() ? (res.buy ? res.buy.shares : (res.unwind ? res.unwind.coins : res.shares)) : res.coins;
+        minOut.value = floor6(metricOut * 0.98);  // refuse if the price moves >2% against you
         const newPct = `${(res.new_price * 100).toFixed(1)}%`;
-        const name = outcomeName();
+        const name = displayName();
+        const oppName = oppDisplayName();
         if (isBuy()) {
           const fee = res.entry_fee || 0, late = res.late_fee || 0;
-          const total = res.coins + fee + late;
-          setPreview(
-            `<div class="win"><span>To win</span>${big('win', res.shares, `<small class="${res.shares >= total ? 'up' : 'down'}">${signed(res.shares - total)} profit</small>`)}</div>` +
-            `<div class="total"><span>You pay</span>${big('total', total)}</div>` +
-            row('Bet', money(res.coins)) +
-            (fee ? row(`Entry fee (first bet${res.creator ? `, to ${escapeHtml(res.creator)}` : ''})`, money(fee)) : '') +
-            lateRow(res, late) +
-            row('You get', `${fmt(res.shares)} shares`) +
-            row('Avg price per share', money(res.avg_price)) +
-            row('If it wins', `you get ${money(res.shares)} (${signed(res.shares - total)})`, 'up') +
-            (res.est_bonus ? row('<span title="Your share of the money that would be left in the pot if this outcome won right now. It changes as people trade.">+ est. pot bonus</span>',
-                                 `~${money(res.est_bonus)}`, 'up') : '') +
-            row('If it loses', `you lose ${money(total)}`, 'down') +
-            row('Balance after', money(balance - total)) +
-            row('New price', newPct),
-            true, `Pay ${money(total)} for “${name}”`);
+          if (res.unwind && !res.buy) {
+            const got = res.unwind.coins - late;
+            setPreview(
+              `<div class="win"><span>Sells opposite first</span>${big('got', got)}</div>` +
+              row('You sell', `${fmt(res.unwind.shares)} shares of “${escapeHtml(oppName)}”`) +
+              row('Sale proceeds', money(res.unwind.coins)) +
+              lateRow(res, late, '−') +
+              row('Balance after', money(balance + got)) +
+              row(isAgainst() ? 'New against price' : 'New price', newPct),
+              true, `Sell “${oppName}” for ${money(got)}`);
+          } else if (res.unwind && res.buy) {
+            const netCash = res.unwind.coins - res.buy.coins - fee - late;
+            const winLbl = isAgainst() ? `If “${escapeHtml(outcomeName())}” loses` : 'If it wins';
+            setPreview(
+              `<div class="win"><span>To win</span>${big('win', res.buy.shares)}</div>` +
+              row('Sells opposite first', `${fmt(res.unwind.shares)} “${escapeHtml(oppName)}” (+${money(res.unwind.coins)})`) +
+              row('Then buys', `${fmt(res.buy.shares)} “${escapeHtml(name)}” (−${money(res.buy.coins)})`) +
+              (fee ? row(`Entry fee (first bet${res.creator ? `, to ${escapeHtml(res.creator)}` : ''})`, money(fee)) : '') +
+              lateRow(res, late) +
+              row(winLbl, `you get ${money(res.buy.shares)}`, 'up') +
+              row('Balance after', money(balance + netCash)) +
+              row(isAgainst() ? 'New against price' : 'New price', newPct),
+              true, `Flip to “${name}”`);
+          } else {
+            const total = res.coins + fee + late;
+            const winLbl = isAgainst() ? `If “${escapeHtml(outcomeName())}” doesn't win` : 'If it wins';
+            const loseLbl = isAgainst() ? `If “${escapeHtml(outcomeName())}” wins` : 'If it loses';
+            setPreview(
+              `<div class="win"><span>To win</span>${big('win', res.shares, `<small class="${res.shares >= total ? 'up' : 'down'}">${signed(res.shares - total)} profit</small>`)}</div>` +
+              `<div class="total"><span>You pay</span>${big('total', total)}</div>` +
+              row('Bet', money(res.coins)) +
+              (fee ? row(`Entry fee (first bet${res.creator ? `, to ${escapeHtml(res.creator)}` : ''})`, money(fee)) : '') +
+              lateRow(res, late) +
+              row('You get', `${fmt(res.shares)} shares`) +
+              row('Avg price per share', money(res.avg_price)) +
+              row(winLbl, `you get ${money(res.shares)} (${signed(res.shares - total)})`, 'up') +
+              (res.est_bonus ? row('<span title="Your share of the money that would be left in the pot if this outcome won right now. It changes as people trade.">+ est. pot bonus</span>',
+                                   `~${money(res.est_bonus)}`, 'up') : '') +
+              row(loseLbl, `you lose ${money(total)}`, 'down') +
+              row('Balance after', money(balance - total)) +
+              row(isAgainst() ? 'New against price' : 'New price', newPct),
+              true, `Pay ${money(total)} for “${name}”`);
+          }
         } else {
           const costOfThese = held() > 0 ? paid() * Math.min(res.shares / held(), 1) : 0;
           const late = res.late_fee || 0, got = res.coins - late;
@@ -439,7 +490,7 @@ function setupTradeForm(form) {
             row('You paid for these', money(costOfThese)) +
             row('Profit / loss', signed(got - costOfThese), got >= costOfThese ? 'up' : 'down') +
             row('Balance after', money(balance + got)) +
-            row('New price', newPct),
+            row(isAgainst() ? 'New against price' : 'New price', newPct),
             true, `Sell for ${money(got)}`);
         }
       } catch (err) {
@@ -460,6 +511,18 @@ function setupTradeForm(form) {
     actionInput.value = btn.dataset.action;
     valueInput.value = '';
     valueInput.step = isBuy() ? '0.01' : 'any';
+    refresh();
+  }));
+  form.querySelectorAll('[data-seg="side"] button').forEach(btn => btn.addEventListener('click', () => {
+    if (!sideInput || btn.dataset.side === sideInput.value) return;
+    form.querySelectorAll('[data-seg="side"] button').forEach(b => {
+      b.classList.toggle('active', b === btn);
+      b.setAttribute('aria-pressed', b === btn ? 'true' : 'false');
+    });
+    sideInput.value = btn.dataset.side;
+    if (limitInput && isLimit()) {
+      limitInput.value = Math.min(99, Math.max(1, Math.round(currentPrice() * 100)));
+    }
     refresh();
   }));
   form.querySelectorAll('[data-seg="order-type"] button').forEach(btn => btn.addEventListener('click', () => {
@@ -500,6 +563,10 @@ function setupPickers() {
     if (form) {
       const buy = form.querySelector('.seg [data-action=buy]');
       if (form.querySelector('input[name=action]').value !== 'buy') buy.click();
+      if (btn.dataset.pickSide) {
+        const sideBtn = form.querySelector(`[data-seg="side"] button[data-side="${btn.dataset.pickSide}"]`);
+        if (sideBtn && form.querySelector('input[name=side]').value !== btn.dataset.pickSide) sideBtn.click();
+      }
       const radio = form.querySelector(`input[name=outcome_id][value="${btn.dataset.pick}"]`);
       if (radio && !radio.checked) { radio.checked = true; radio.dispatchEvent(new Event('change', { bubbles: true })); }
     }
@@ -1016,3 +1083,57 @@ function setupBetBar() {
     update();
   });
 })();
+
+// Weekly lottery buy form: +1/+5/+10 buttons increment quantity without submitting; Buy button submits.
+document.querySelectorAll('form[data-lottery-form]').forEach(form => {
+  const input = form.querySelector('#ticket-count');
+  const btn = form.querySelector('#lottery-buy-btn');
+  const price = parseFloat(form.dataset.price) || 100;
+  const max = parseInt(form.dataset.max, 10) || 0;
+  if (!input || !btn) return;
+  const sync = () => {
+    let n = parseInt(input.value, 10);
+    if (!isFinite(n) || n < 1) n = 0;
+    if (max > 0 && n > max) n = max;
+    btn.disabled = max <= 0 || n < 1;
+    btn.textContent = n >= 1
+      ? `Buy ${n} random ticket${n === 1 ? '' : 's'} · Ⓜ${(n * price).toLocaleString()}`
+      : 'Buy random ticket(s)';
+  };
+  form.querySelectorAll('[data-lottery-add]').forEach(b => b.addEventListener('click', () => {
+    if (max <= 0) return;
+    const add = parseInt(b.dataset.lotteryAdd, 10) || 0;
+    const cur = parseInt(input.value, 10) || 0;
+    input.value = Math.min(max, Math.max(1, cur + add));
+    sync();
+  }));
+  const maxBtn = form.querySelector('[data-lottery-max]');
+  if (maxBtn) maxBtn.addEventListener('click', () => {
+    if (max <= 0) return;
+    input.value = max;
+    sync();
+  });
+  input.addEventListener('input', sync);
+  sync();
+});
+
+// Weekly lottery bulk sell: track selected checkboxes and update "Sell selected" button.
+document.querySelectorAll('form[data-bulk-sell-form]').forEach(form => {
+  const boxes = [...document.querySelectorAll('input[name="ticket_ids"][form="bulk-sell-form"]')];
+  const allBox = form.querySelector('[data-bulk-select-all]');
+  const btn = form.querySelector('[data-bulk-sell-btn]');
+  const price = parseFloat(form.dataset.sellPrice) || 50;
+  if (!btn || !boxes.length) return;
+  const sync = () => {
+    const n = boxes.filter(b => b.checked).length;
+    btn.disabled = n === 0;
+    btn.textContent = n > 0 ? `Sell ${n} selected (Ⓜ${(n * price).toLocaleString()})` : 'Sell selected';
+    if (allBox) allBox.checked = n > 0 && n === boxes.length;
+  };
+  boxes.forEach(b => b.addEventListener('change', sync));
+  if (allBox) allBox.addEventListener('change', () => {
+    boxes.forEach(b => { b.checked = allBox.checked; });
+    sync();
+  });
+  sync();
+});

@@ -732,6 +732,8 @@ td .tag, .tag.pill { background: var(--surface-2); padding: 2px 7px; border-radi
 .outcome-pct { display: flex; flex-direction: column; align-items: flex-end; line-height: 1.1; }
 .outcome-pct strong { font-size: 1.25rem; font-weight: 800; font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
 .outcome-row .price-btn { min-width: 108px; min-height: 38px; }
+.outcome-actions { display: flex; gap: 6px; flex-wrap: nowrap; }
+.outcome-actions .price-btn { min-width: 96px; padding: 0 10px; font-size: .86rem; }
 .stats { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); font-size: .84rem; color: var(--muted); font-variant-numeric: tabular-nums; }
 .stats b { color: var(--ink); font-weight: 650; }
 .result { font-size: 1.6rem; font-weight: 800; color: var(--up); margin: 0 0 6px; letter-spacing: -.02em; }
@@ -1233,3 +1235,35 @@ dialog h2 { margin-top: 0; font-size: 1.15rem; }
 .reason-list .pts { font-weight: 700; font-variant-numeric: tabular-nums; min-width: 3em; }
 .is-disabled { opacity: .55; }
 @media (max-width: 560px) { .factor { grid-template-columns: 1fr; } .credit-hero .big { font-size: 2.6rem; } }
+
+/* weekly lottery */
+.lottery-hero-top { display: flex; justify-content: space-between; align-items: center; gap: 18px; flex-wrap: wrap; }
+.lottery-pot { font-size: clamp(2rem, 4.5vw, 2.8rem); font-weight: 850; letter-spacing: -.03em; font-variant-numeric: tabular-nums; margin: 2px 0 4px; color: var(--yes); }
+.lottery-buy-btn { margin-top: 4px; font-weight: 800; }
+.lottery-secret { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
+.lottery-balls { display: flex; gap: 8px; align-items: center; }
+.lottery-balls.sm { gap: 5px; }
+.ball {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 40px; height: 40px; border-radius: 999px; font-weight: 800; font-size: 1.15rem;
+  background: var(--surface-2); border: 1.5px solid var(--line-strong); color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+.lottery-balls.sm .ball { width: 30px; height: 30px; font-size: .92rem; }
+.ball.mystery { background: var(--surface-2); color: var(--muted); border-style: dashed; }
+.ball.win, .ball.exact { background: var(--yes-tint); border-color: var(--yes); color: var(--yes); }
+.ball.present { background: var(--warn-tint, rgba(217, 119, 6, .14)); border-color: #d97706; color: #b45309; }
+.lottery-meta { display: flex; flex-wrap: wrap; gap: 8px 18px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); font-size: .86rem; color: var(--muted); }
+.lottery-meta b { color: var(--ink); }
+.lottery-prizes { display: flex; flex-direction: column; gap: 6px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); font-size: .9rem; }
+.lottery-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 16px; }
+.lottery-quick { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.ticket-list { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; }
+.ticket-chip {
+  display: flex; align-items: center; gap: 10px; padding: 8px 12px;
+  border-radius: 12px; background: var(--surface-2); border: 1px solid var(--line);
+}
+.ticket-chip.won { border-color: var(--yes); background: var(--yes-tint); }
+.lottery-last-top { display: flex; justify-content: space-between; align-items: center; gap: 14px; flex-wrap: wrap; margin-top: 8px; }
+.lottery-banner { background: var(--yes-tint); border-bottom-color: var(--yes); }
+.lottery-banner .ann-tag { background: var(--yes); color: #fff; }

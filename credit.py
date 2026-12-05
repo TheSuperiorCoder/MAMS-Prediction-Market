@@ -35,7 +35,7 @@ DEFAULTS = {
     "default_cap": 450, "overdue_cap": 560, "held_cap": 500,
     "risk_floor": 30, "risk_penalty": 0.8,   # alt-risk score at/above the floor costs penalty x risk points
     "grace_days": 2,                    # keep equal to LOAN_GRACE_DAYS
-    "limit_floor": 500.0, "limit_ratio": 7.0,
+    "limit_floor": 500.0, "limit_ratio": 5.0,
     "max_adjust": 150,
     # Each loan repaid late takes late_penalty points off, fading with half_life, up to late_penalty_cap in total.
     "late_penalty": 25, "late_penalty_cap": 120,
@@ -181,7 +181,13 @@ def compute_credit(db, uid, cfg, now=None, bets=0.0, risk=None, adjust=0, grace_
     loans = db.execute("SELECT * FROM loans WHERE borrower_id = ? AND accepted_at IS NOT NULL "
                        "AND status IN ('active', 'repaid', 'forgiven')", (uid,)).fetchall()
     grace = cfg["grace_days"]
-    start_ts = (_dt(grace_start) or datetime.fromtimestamp(0)).timestamp() if grace_start else 0.0
+    def _ts(dt):
+        try:
+            return dt.timestamp()
+        except (OSError, OverflowError, ValueError):
+            return 0.0
+    gs_dt = _dt(grace_start) if grace_start else None
+    start_ts = _ts(gs_dt) if gs_dt else 0.0
 
     def grace_end(loan):
         due_ts = (_dt(loan["due_at"]) or now).timestamp()
