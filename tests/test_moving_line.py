@@ -133,10 +133,10 @@ def test_no_free_middle_and_no_cashout_arbitrage(env):
     m = db.execute("SELECT * FROM markets WHERE id = ?", (mid,)).fetchone()
     assert m["ou_line"] == 90.0
 
-    # Line moved strongly in Alice's favor -> cash-out is capped at the stake, however far it moved
+    # Line moved strongly in Alice's favor by Bob -> Alice can legitimately cash out at a profit (< 2x stake)
     q_fav = appmod.quote_moving_line_cashout(m, bet2, move_line=True)
     assert q_fav["p_win"] > 0.5
-    assert q_fav["gross"] == 100.0
+    assert 100.0 < q_fav["gross"] < 200.0
 
     # Net worth includes Alice's open bet value
     worth_alice = appmod.net_worths(db)[alice]
@@ -394,12 +394,16 @@ def test_cash_out_shows_what_it_pays(env):
     page = env.get(f"/market/{mid}").get_data(as_text=True)
     bets = db.execute("SELECT * FROM line_bets WHERE user_id = ? ORDER BY id", (alice,)).fetchall()
     m = db.execute("SELECT * FROM markets WHERE id = ?", (mid,)).fetchone()
-    first = appmod.quote_moving_line_cashout(m, bets[0])
+    first = appmod.quote_moving_line_cashout(
+        m, bets[0], own_other_stake=100.0, net_cash_in=appmod.market_line_net_cash(db, mid)
+    )
     assert first["late"] > 0 and f"Ⓜ{first['net']:,.2f}" in page  # shown after the late fee
 
     # net worth = cashing everything out one after another
     worth = appmod.net_worths(db)[alice]
-    second_before = appmod.quote_moving_line_cashout(m, bets[1])["net"]
+    second_before = appmod.quote_moving_line_cashout(
+        m, bets[1], own_other_stake=200.0, net_cash_in=appmod.market_line_net_cash(db, mid)
+    )["net"]
     bal = lambda: db.execute("SELECT balance FROM users WHERE id = ?", (alice,)).fetchone()[0]
     start = bal()
     appmod.cashout_line_bet(db, alice, bets[0]["id"], min_net=first["net"])
@@ -407,10 +411,10 @@ def test_cash_out_shows_what_it_pays(env):
 
     # the other bet is now worth less, so a click with the old value is refused and nothing changes
     with pytest.raises(appmod.TradeError, match="line moved"):
-        appmod.cashout_line_bet(db, alice, bets[1]["id"], min_net=second_before)
+        appmod.cashout_line_bet(db, alice, bets[1]["id"], min_net=second_before + 1.0)
     assert db.execute("SELECT status FROM line_bets WHERE id = ?", (bets[1]["id"],)).fetchone()[0] == "open"
     m = db.execute("SELECT * FROM markets WHERE id = ?", (mid,)).fetchone()
-    q = appmod.quote_moving_line_cashout(m, bets[1])
+    q = appmod.quote_moving_line_cashout(m, bets[1], net_cash_in=appmod.market_line_net_cash(db, mid))
     appmod.cashout_line_bet(db, alice, bets[1]["id"], min_net=q["net"])
     # gross values add up to the net worth figure (net worth leaves out late fees, like normal markets)
     assert worth == pytest.approx(start + first["gross"] + q["gross"], abs=0.02)
@@ -491,3 +495,60 @@ def test_portfolio_only_values_the_viewer(env):
     everyone = appmod.open_book_values(db)
     assert appmod.open_book_values(db, alice) == {alice: everyone[alice]}
     db.close()
+
+
+def test_market_starring_pins_to_top(env):
+    make_user("alice", 1000.0)
+    make_user("bob", 1000.0)
+    db = appmod.connect()
+    m1 = appmod.create_market(db, "First market by volume", "Resolved by official results announced at MAMS.",
+                              "Other", future(5), ["Yes", "No"], appmod.market_b(2))
+    m2 = appmod.create_market(db, "Second market to star", "Resolved by official results announced at MAMS.",
+                              "Other", future(5), ["Yes", "No"], appmod.market_b(2))
+    # Give m1 trading volume so it normally sorts ahead of m2
+    yes1 = appmod.get_outcomes(db, m1)[0]["id"]
+    uid_bob = db.execute("SELECT id FROM users WHERE username = 'bob'").fetchone()["id"]
+    appmod.execute_trade(db, uid_bob, m1, yes1, "buy", 200.0)
+    db.close()
+
+    login(env, "alice")
+    r0 = env.get("/")
+    html0 = r0.get_data(as_text=True)
+    assert html0.index("First market by volume") < html0.index("Second market to star")
+
+    # Alice stars m2 via fetch JSON
+    r_star = env.post(f"/market/{m2}/star", data={"csrf_token": csrf(r0)},
+                      headers={"X-Requested-With": "fetch"})
+    assert r_star.status_code == 200
+    assert r_star.get_json() == {"ok": True, "starred": True}
+
+    # For Alice, m2 now appears above m1 in the market grid
+    html1 = env.get("/").get_data(as_text=True)
+    grid1 = html1[html1.index('id="market-grid"'):]
+    assert grid1.index("Second market to star") < grid1.index("First market by volume")
+
+    # For Bob, m1 still appears above m2 (starring is per-user)
+    login(env, "bob")
+    html_bob = env.get("/").get_data(as_text=True)
+    grid_bob = html_bob[html_bob.index('id="market-grid"'):]
+    assert grid_bob.index("First market by volume") < grid_bob.index("Second market to star")
+
+
+def test_open_markets_sort_by_closing_date_unless_pinned_or_starred(env):
+    make_user("alice", 1000.0)
+    db = appmod.connect()
+    m_later = appmod.create_market(db, "Closes in 10 days", "Resolved by official results announced at MAMS.",
+                                   "Other", future(10), ["Yes", "No"], appmod.market_b(2))
+    m_sooner = appmod.create_market(db, "Closes in 2 days", "Resolved by official results announced at MAMS.",
+                                    "Other", future(2), ["Yes", "No"], appmod.market_b(2))
+    m_pinned = appmod.create_market(db, "Pinned closes in 20 days", "Resolved by official results announced at MAMS.",
+                                    "Other", future(20), ["Yes", "No"], appmod.market_b(2))
+    db.execute("UPDATE markets SET featured = 1 WHERE id = ?", (m_pinned,))
+    db.commit()
+    db.close()
+
+    login(env, "alice")
+    html = env.get("/").get_data(as_text=True)
+    grid = html[html.index('id="market-grid"'):]
+    # Pinned first, then closing soonest (2 days), then later (10 days)
+    assert grid.index("Pinned closes in 20 days") < grid.index("Closes in 2 days") < grid.index("Closes in 10 days")

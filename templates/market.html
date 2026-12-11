@@ -14,12 +14,25 @@
     <div class="card head-card" data-live-state="{{ b.state }}" data-live-version="{{ g.live_version }}">
       <div class="card-meta">
         <span class="meta-left"><span class="tag">{{ b.m.category }}</span>{% if b.m.featured %}<span class="featured">★ Featured</span>{% endif %}</span>
-        {% if b.state == 'open' %}<span class="status status-live" title="Betting closes {{ b.m.closes_at|when }}">Open · closes {{ b.m.closes_at|until }}</span>
-        {% elif b.state == 'closed' %}<span class="status status-closed">Betting closed — awaiting result</span>
-        {% elif b.state == 'proposed' %}<span class="status status-pending">Result proposed</span>
-        {% elif b.state == 'disputed' %}<span class="status status-rejected">Result disputed</span>
-        {% elif b.state == 'resolved' %}<span class="status status-resolved">Resolved {{ b.m.resolved_at|when }}</span>
-        {% else %}<span class="status status-cancelled">Cancelled — all bets refunded</span>{% endif %}
+        <span class="meta-right">
+          {% if b.state == 'open' %}<span class="status status-live" title="Betting closes {{ b.m.closes_at|when }}">Open · closes {{ b.m.closes_at|until }}</span>
+          {% elif b.state == 'closed' %}<span class="status status-closed">Betting closed — awaiting result</span>
+          {% elif b.state == 'proposed' %}<span class="status status-pending">Result proposed</span>
+          {% elif b.state == 'disputed' %}<span class="status status-rejected">Result disputed</span>
+          {% elif b.state == 'resolved' %}<span class="status status-resolved">Resolved {{ b.m.resolved_at|when }}</span>
+          {% else %}<span class="status status-cancelled">Cancelled — all bets refunded</span>{% endif %}
+          {% if user %}
+          <form method="post" action="{{ url_for('toggle_star_market', mid=b.m.id) }}" class="star-form" data-star-form>
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <input type="hidden" name="next" value="{{ url_for('market', mid=b.m.id) }}">
+            <button type="submit" class="star-btn" aria-pressed="{{ 'true' if is_starred else 'false' }}"
+                    title="{{ 'Unstar market' if is_starred else 'Star market (pins to top)' }}">
+              <span aria-hidden="true">{{ '★' if is_starred else '☆' }}</span>
+              <span class="sr-only">{{ 'Unstar' if is_starred else 'Star' }} this market</span>
+            </button>
+          </form>
+          {% endif %}
+        </span>
       </div>
       <h1 class="question">{{ b.m.question }}</h1>
       {% if b.moving_line %}

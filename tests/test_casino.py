@@ -73,7 +73,7 @@ def test_slots_pay_back_less_than_is_bet():
         m = casino.slot_multiplier(reels)
         ev += p * m
         hit += p if m else 0
-    assert 0.9 < ev < 0.97   # the house keeps a small edge
+    assert 0.85 < ev < 0.95  # clean round multipliers, ~89% payback
     assert 0.3 < hit < 0.45  # but something wins fairly often
 
 
@@ -82,10 +82,10 @@ def test_slot_spin_moves_the_right_money(env, monkeypatch):
     db = appmod.connect()
     monkeypatch.setattr(casino, "spin_reels", lambda: ["seven", "seven", "seven"])
     row = appmod.play_slots(db, uid, 10)
-    assert row["payout"] == 1500.0 and balance(db, uid) == 2490.0
+    assert row["payout"] == 2500.0 and balance(db, uid) == 3490.0
     monkeypatch.setattr(casino, "spin_reels", lambda: ["lemon", "bell", "star"])
     appmod.play_slots(db, uid, 10)
-    assert balance(db, uid) == 2480.0
+    assert balance(db, uid) == 3480.0
     kinds = [r["kind"] for r in db.execute("SELECT kind FROM activity WHERE user_id = ?", (uid,))]
     assert kinds == ["casino"] * 3  # bet + win, then bet
     db.close()
@@ -101,14 +101,17 @@ def test_bet_limits(env, bet):
     db.close()
 
 
-def test_borrowed_money_can_be_gambled(env):
+def test_slots_cannot_use_borrowed_money(env):
     lender, uid = make_user("lender"), make_user("alice", balance=50.0)
     db = appmod.connect()
     db.execute("INSERT INTO loans (lender_id, borrower_id, principal, rate, days, owed, status, created_at) "
                "VALUES (?, ?, 40, 5, 7, 40, 'active', ?)", (lender, uid, appmod.now_str()))
     db.commit()
-    appmod.play_slots(db, uid, 50)  # Ⓜ40 of the Ⓜ50 is borrowed
-    with pytest.raises(appmod.TradeError, match="need"):
+    # Ⓜ40 of the Ⓜ50 is borrowed, so only Ⓜ10 of own cash can be wagered on slots
+    with pytest.raises(appmod.TradeError, match="borrowed money"):
+        appmod.play_slots(db, uid, 50)
+    appmod.play_slots(db, uid, 10)  # own unborrowed cash works
+    with pytest.raises(appmod.TradeError, match="borrowed money|need"):
         appmod.play_slots(db, uid, 1000)
     db.close()
 
@@ -120,8 +123,8 @@ def test_blackjack_pays_three_to_two(env, monkeypatch):
     rig(monkeypatch, "A♠", "9♥", "K♦", "7♣")
     db = appmod.connect()
     row = appmod.start_blackjack(db, uid, 100)
-    assert row["status"] == "done" and row["result"] == "blackjack" and row["payout"] == 250.0
-    assert balance(db, uid) == 1150.0
+    assert row["status"] == "done" and row["result"] == "blackjack" and row["payout"] == 220.0
+    assert balance(db, uid) == 1120.0
     db.close()
 
 
@@ -145,7 +148,7 @@ def test_hit_stand_and_dealer_draws_to_17(env, monkeypatch):
     row = appmod.blackjack_action(db, uid, "stand")
     state = json.loads(row["state"])
     assert state["dealer"] == ["10♥", "6♣", "2♥"]
-    assert row["result"] == "win" and balance(db, uid) == 1050.0
+    assert row["result"] == "win" and balance(db, uid) == 1040.0
     db.close()
 
 
@@ -166,8 +169,8 @@ def test_double_down(env, monkeypatch):
     db = appmod.connect()
     appmod.start_blackjack(db, uid, 100)
     row = appmod.blackjack_action(db, uid, "double")
-    assert row["bet"] == 200.0 and row["result"] == "win" and row["payout"] == 400.0
-    assert balance(db, uid) == 1200.0
+    assert row["bet"] == 200.0 and row["result"] == "win" and row["payout"] == 360.0
+    assert balance(db, uid) == 1160.0
     with pytest.raises(appmod.TradeError):
         appmod.blackjack_action(db, uid, "hit")  # the hand is over
     db.close()
@@ -242,15 +245,15 @@ def test_casino_losses_go_into_the_lottery_pot(env, monkeypatch):
     pot = lambda: db.execute("SELECT pot, casino_inflows FROM lottery_draws WHERE status = 'open'").fetchone()
     start = pot()["pot"]
     monkeypatch.setattr(casino, "spin_reels", lambda: ["lemon", "bell", "star"])
-    appmod.play_slots(db, uid, 10)                       # lost 10
+    appmod.play_slots(db, uid, 10)                       # house +10 (net +10 -> pot +10)
     monkeypatch.setattr(casino, "spin_reels", lambda: ["cherry", "bell", "star"])
-    appmod.play_slots(db, uid, 10)                       # bet back: nothing lost
+    appmod.play_slots(db, uid, 10)                       # bet back: net still +10
     monkeypatch.setattr(casino, "spin_reels", lambda: ["cherry", "cherry", "cherry"])
-    appmod.play_slots(db, uid, 10)                       # won: nothing lost, and the pot doesn't pay it
+    appmod.play_slots(db, uid, 10)                       # player wins 30 (house -20 -> net -10, pot stays +10)
     rig(monkeypatch, "10♠", "10♥", "6♦", "9♣")
     appmod.start_blackjack(db, uid, 25)
-    appmod.blackjack_action(db, uid, "stand")            # 16 vs 19: lost 25
-    assert pot()["pot"] == start + 35 and pot()["casino_inflows"] == 35
+    appmod.blackjack_action(db, uid, "stand")            # 16 vs 19: house +25 (net +15 -> pot +5 more = +15 total)
+    assert pot()["pot"] == start + 15 and pot()["casino_inflows"] == 15
     db.close()
 
 
@@ -259,9 +262,9 @@ def test_no_bet_size_limit(env, monkeypatch):
     db = appmod.connect()
     monkeypatch.setattr(casino, "spin_reels", lambda: ["lemon", "lemon", "lemon"])
     appmod.play_slots(db, uid, 5000)            # the whole balance
-    assert balance(db, uid) == 40000.0
+    assert balance(db, uid) == 25000.0
     appmod.play_slots(db, uid, 0.01)            # and a single cent
-    assert balance(db, uid) == 40000.07
+    assert balance(db, uid) == 25000.04
     db.close()
 
 
@@ -269,7 +272,7 @@ def test_bet_boxes_start_at_the_last_bet(env, monkeypatch):
     make_user("alice")
     login(env, "alice")
     page = env.get("/casino")
-    assert page.get_data(as_text=True).count('name="bet"') == 2 and 'value="10"' in page.get_data(as_text=True)
+    assert page.get_data(as_text=True).count('name="bet"') == 6 and 'value="10"' in page.get_data(as_text=True)
     monkeypatch.setattr(casino, "spin_reels", lambda: ["lemon", "bell", "star"])
     env.post("/casino/slots", data={"csrf_token": csrf(page), "bet": "12.5"})
     rig(monkeypatch, "6♠", "10♥", "5♦", "7♣", "10♠")
@@ -286,9 +289,172 @@ def test_in_page_spin_returns_json(env, monkeypatch):
     monkeypatch.setattr(casino, "spin_reels", lambda: ["bell", "bell", "bell"])
     hdr = {"X-Requested-With": "fetch"}
     res = env.post("/casino/slots", data={"csrf_token": csrf(page), "bet": "10"}, headers=hdr).get_json()
-    assert res["ok"] and res["payout"] == 150.0 and res["balance_from"] == 1000.0 and res["balance"] == 1140.0
+    assert res["ok"] and res["payout"] == 100.0 and res["balance_from"] == 1000.0 and res["balance"] == 1090.0
     assert [strip[-2] for strip in res["strips"]] == ["🔔"] * 3  # each reel stops on the result
-    assert "Won Ⓜ150.00" in res["message"]
+    assert "Won Ⓜ100.00" in res["message"]
     res = env.post("/casino/slots", data={"csrf_token": csrf(page), "bet": "5000"}, headers=hdr).get_json()
     assert not res["ok"] and "need" in res["error"]
     assert "Won" not in env.get("/casino").get_data(as_text=True)  # nothing left over to replay on the next load
+
+
+# ---------------------------------------------------------------- plinko & mines
+
+def test_plinko_rtp_and_play(env, monkeypatch):
+    import math
+    probs = [math.comb(casino.PLINKO_ROWS, k) / (2 ** casino.PLINKO_ROWS) for k in range(casino.PLINKO_ROWS + 1)]
+    for risk, mults in casino.PLINKO_TABLES.items():
+        ev = sum(p * m for p, m in zip(probs, mults))
+        assert 0.85 <= ev <= 0.95, f"{risk} RTP {ev:.4f} out of range"
+
+    make_user("alice")
+    login(env, "alice")
+    page = env.get("/casino")
+    monkeypatch.setattr(casino, "drop_plinko", lambda risk="medium": ([0] * 8, 0, casino.PLINKO_TABLES[risk][0]))
+    res = env.post("/casino/plinko", data={"csrf_token": csrf(page), "bet": "10", "risk": "high"},
+                   headers={"X-Requested-With": "fetch"}).get_json()
+    assert res["ok"] and res["bucket"] == 0 and res["mult"] == 30 and res["payout"] == 300.0
+    assert res["balance"] == 1290.0
+
+
+def test_mines_hidden_until_done_and_cashout(env, monkeypatch):
+    make_user("alice")
+    login(env, "alice")
+    page = env.get("/casino")
+    tok = csrf(page)
+    hdr = {"X-Requested-With": "fetch"}
+    monkeypatch.setattr(casino, "new_mines_board", lambda mc: {"mines": [0, 1, 2, 3, 4], "revealed": [], "mine_count": 5})
+
+    r1 = env.post("/casino/mines/start", data={"csrf_token": tok, "bet": "100", "mines": "5"}, headers=hdr).get_json()
+    assert r1["ok"] and r1["mines"] == [] and not r1["done"] and not r1["can_cashout"]
+    assert r1["balance"] == 900.0
+
+    # Open mines game still counts in net worth
+    db = appmod.connect()
+    uid = db.execute("SELECT id FROM users WHERE username = 'alice'").fetchone()["id"]
+    assert appmod.net_worths(db)[uid] == 1000.0
+    db.close()
+
+    # Reveal two safe tiles (5 and 6)
+    r2 = env.post("/casino/mines/reveal", data={"csrf_token": tok, "tile": "5"}, headers=hdr).get_json()
+    assert r2["ok"] and r2["mines"] == [] and r2["can_cashout"] and r2["mult"] > 1.0
+    r3 = env.post("/casino/mines/reveal", data={"csrf_token": tok, "tile": "6"}, headers=hdr).get_json()
+    assert r3["ok"] and r3["mult"] > r2["mult"]
+
+    # Cash out
+    r4 = env.post("/casino/mines/cashout", data={"csrf_token": tok}, headers=hdr).get_json()
+    assert r4["ok"] and r4["done"] and r4["result"] == "win"
+    assert r4["mines"] == [0, 1, 2, 3, 4]
+    assert r4["payout"] > 100.0
+
+    # Start another board and hit a mine (tile 0)
+    r5 = env.post("/casino/mines/start", data={"csrf_token": tok, "bet": "50", "mines": "5"}, headers=hdr).get_json()
+    assert r5["ok"]
+    r6 = env.post("/casino/mines/reveal", data={"csrf_token": tok, "tile": "0"}, headers=hdr).get_json()
+    assert r6["ok"] and r6["done"] and r6["result"] == "lose" and r6["hit"] == 0 and r6["payout"] == 0
+
+
+def test_big_win_banner_over_10x_and_expiry(env, monkeypatch):
+    alice = make_user("alice")
+    bob = make_user("bob")
+    db = appmod.connect()
+
+    # Exactly 10x does NOT trigger the >10x banner
+    monkeypatch.setattr(casino, "spin_reels", lambda: ["bell", "bell", "bell"])
+    appmod.play_slots(db, alice, 10)
+    assert "big-win-banner" not in env.get("/").get_data(as_text=True)
+
+    # 25x (star) DOES trigger the banner sitewide
+    monkeypatch.setattr(casino, "spin_reels", lambda: ["star", "star", "star"])
+    appmod.play_slots(db, alice, 10)
+    html1 = env.get("/").get_data(as_text=True)
+    assert "big-win-banner" in html1 and "alice" in html1 and "25×" in html1
+
+    # Another >10x win (30x Plinko by bob) replaces it
+    monkeypatch.setattr(casino, "drop_plinko", lambda risk="medium": ([0] * 8, 0, 30))
+    appmod.play_plinko(db, bob, 10, risk="high")
+    html2 = env.get("/").get_data(as_text=True)
+    assert "bob" in html2 and "30×" in html2 and "alice" not in html2
+
+    # Once expired (>24h), banner disappears automatically
+    appmod.set_setting(db, "big_win_banner", json.dumps({"text": "old", "expires_at": "2020-01-01 00:00:00"}))
+    assert "big-win-banner" not in env.get("/").get_data(as_text=True)
+    db.close()
+
+
+def test_hilo_rtp_streak_cashout_and_loss(env, monkeypatch):
+    # Every rank's Hi-Lo options have ~90% RTP (0.85 <= p * mult <= 0.91)
+    for r in casino.RANKS:
+        opts = casino.hilo_options(r + "♠")
+        for _, (_, mult, prob) in opts.items():
+            assert 0.85 <= mult * prob <= 0.91
+
+    make_user("alice")
+    login(env, "alice")
+    page = env.get("/casino")
+    tok = csrf(page)
+    hdr = {"X-Requested-With": "fetch"}
+
+    draws = iter(["A♠", "A♥", "9♦", "2♣"])  # Ace -> Same (11.7x!) -> Cashout; then 9 -> High -> 2 (lose)
+    monkeypatch.setattr(casino, "draw_hilo_card", lambda: next(draws))
+
+    r1 = env.post("/casino/hilo/start", data={"csrf_token": tok, "bet": "10"}, headers=hdr).get_json()
+    assert r1["ok"] and not r1["done"] and not r1["can_cashout"] and r1["balance"] == 990.0
+
+    # Open Hi-Lo game counts in net worth
+    db = appmod.connect()
+    uid = db.execute("SELECT id FROM users WHERE username = 'alice'").fetchone()["id"]
+    assert appmod.net_worths(db)[uid] == 1000.0
+    db.close()
+
+    # Guess Same on Ace -> 11.7x!
+    r2 = env.post("/casino/hilo/guess", data={"csrf_token": tok, "choice": "same"}, headers=hdr).get_json()
+    assert r2["ok"] and not r2["done"] and r2["can_cashout"] and r2["mult"] == 11.7
+
+    # Cash out -> Ⓜ117.00 + triggers >10x Big Win banner!
+    r3 = env.post("/casino/hilo/cashout", data={"csrf_token": tok}, headers=hdr).get_json()
+    assert r3["ok"] and r3["done"] and r3["payout"] == 117.0
+    assert "big-win-banner" in env.get("/").get_data(as_text=True)
+
+    # Start again (9♦), guess High, draw 2♣ -> lose
+    r4 = env.post("/casino/hilo/start", data={"csrf_token": tok, "bet": "20"}, headers=hdr).get_json()
+    assert r4["ok"]
+    r5 = env.post("/casino/hilo/guess", data={"csrf_token": tok, "choice": "high"}, headers=hdr).get_json()
+    assert r5["ok"] and r5["done"] and r5["result"] == "lose" and r5["payout"] == 0
+
+
+def test_tower_climb_cashout_and_secret_unlocks(env, monkeypatch):
+    make_user("alice", balance=1000.0)
+    login(env, "alice")
+    page = env.get("/casino")
+    tok = csrf(page)
+    hdr = {"X-Requested-With": "fetch"}
+
+    # Bomb is always door 2 on every row
+    monkeypatch.setattr(casino, "new_tower_board", lambda mode="easy": {
+        "mode": mode, "rows": [[2] for _ in range(casino.TOWER_ROWS)], "picks": [], "row": 0
+    })
+
+    # Start Tower (Easy, Ⓜ10)
+    r1 = env.post("/casino/tower/start", data={"csrf_token": tok, "bet": "10", "mode": "easy"}, headers=hdr).get_json()
+    assert r1["ok"] and r1["rows"] == [] and not r1["done"] and not r1["can_cashout"]
+
+    # Climb all 8 rows picking door 0 (safe) -> auto-wins at row 8 & unlocks secret_tower_top!
+    for idx in range(casino.TOWER_ROWS):
+        rk = env.post("/casino/tower/pick", data={"csrf_token": tok, "door": "0"}, headers=hdr).get_json()
+        assert rk["ok"]
+    assert rk["done"] and rk["result"] == "win" and rk["row"] == 8 and rk["mult"] > 10.0
+    assert "big-win-banner" in env.get("/").get_data(as_text=True)
+
+    # Also test hitting a bomb on row 1
+    r_bad = env.post("/casino/tower/start", data={"csrf_token": tok, "bet": "10", "mode": "easy"}, headers=hdr).get_json()
+    assert r_bad["ok"]
+    r_boom = env.post("/casino/tower/pick", data={"csrf_token": tok, "door": "2"}, headers=hdr).get_json()
+    assert r_boom["ok"] and r_boom["done"] and r_boom["result"] == "lose" and r_boom["hit"] == [0, 2]
+
+    # Verify secret_tower_top unlocked on /profile
+    db = appmod.connect()
+    uid = db.execute("SELECT id FROM users WHERE username = 'alice'").fetchone()["id"]
+    got = appmod.unlocked_achievements(db, uid)
+    assert "secret_tower_top" in got
+    db.close()
+    assert "Tower Climber" in env.get("/profile").get_data(as_text=True)

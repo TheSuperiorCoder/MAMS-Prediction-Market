@@ -1,4 +1,5 @@
 <!doctype html>
+{% from "_ui.html" import avatar_icon %}
 <html lang="en" class="no-js">
 <head>
   <meta charset="utf-8">
@@ -92,9 +93,9 @@
           <span class="balance-label">Cash</span><span><span class="coin">Ⓜ</span><span data-balance-value>{{ user.balance|money }}</span></span>
         </a>
         <details class="user-menu desk-only">
-          <summary class="avatar" aria-label="Account menu for {{ user.username }}">{{ user.username[:1] }}</summary>
+          <summary class="avatar" aria-label="Account menu for {{ user.username }}">{{ avatar_icon(user_avatar_key, user.username) }}</summary>
           <div class="menu-pop">
-            <div class="menu-who">Signed in as<strong>{{ user.username }}</strong></div>
+            <div class="menu-who">Signed in as<strong class="{{ user_name_color }}">{{ user.username }}</strong>{% if user_title_label %}<div class="muted small">{{ user_title_label }}</div>{% endif %}</div>
             <a href="{{ url_for('portfolio') }}">{{ icon('portfolio') }}Portfolio</a>
             <a href="{{ url_for('balance_history') }}">{{ icon('history') }}Balance history</a>
             <a href="{{ url_for('activity') }}">{{ icon('activity') }}Activity</a>
@@ -123,6 +124,7 @@
   {%- else %}Today only: make a market, or bet Ⓜ{{ PROMO_MIN_BET|int }}+ on two different markets ({{ pr.bets }}/2 so far), for a one-time <b>Ⓜ{{ BLACK_FRIDAY_BONUS|int }} bonus</b>. Bets must still be held at midnight; a proposed market counts once an admin approves it.
   {%- endif %}</span></div></div>{% endif %}
 {% if lottery_banner %}<div class="announcement lottery-banner" role="status"><div class="wrap"><span class="ann-tag">Jackpot</span><span>{{ lottery_banner }} <a href="{{ url_for('lottery') }}#last-week">View draw →</a></span></div></div>{% endif %}
+{% if big_win_banner %}<div class="announcement big-win-banner" role="status"><div class="wrap"><span class="ann-tag">Big win</span><span>{{ big_win_banner }} <a href="{{ url_for('casino_page') }}">Casino →</a></span></div></div>{% endif %}
 {% if announcement %}<div class="announcement" role="status"><div class="wrap"><span class="ann-tag">Notice</span><span>{{ announcement }}</span></div></div>{% endif %}
 
 <main class="wrap">
@@ -207,7 +209,7 @@
 <dialog id="menu-sheet" class="sheet" aria-label="Menu">
   <div class="sheet-grip" aria-hidden="true"></div>
   <div class="sheet-head">
-    <span class="sheet-who"><span class="avatar sm" aria-hidden="true">{{ user.username[:1] }}</span><strong>{{ user.username }}</strong></span>
+    <span class="sheet-who"><span class="avatar sm" aria-hidden="true">{{ avatar_icon(user_avatar_key, user.username) }}</span><strong class="{{ user_name_color }}">{{ user.username }}</strong></span>
     <button type="button" class="btn btn-small btn-ghost" data-close-sheet aria-label="Close menu">✕</button>
   </div>
   <nav class="sheet-nav" aria-label="More">

@@ -4,7 +4,11 @@
   <form method="post" action="{{ action }}" class="stack casino-bet" {{ 'data-slot-form' if slots }}>
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
     <div class="field">
+      {% if slots %}
+      <span>Bet <em class="muted">(up to your Ⓜ<span data-slots-cash>{{ slots_cash|money }}</span> own cash, excl. loans)</em></span>
+      {% else %}
       <span>Bet <em class="muted">(up to your Ⓜ<span data-own-cash>{{ own_cash|money }}</span>)</em></span>
+      {% endif %}
       <div class="amount-box">
         <span class="prefix" aria-hidden="true">Ⓜ</span>
         <input type="number" name="bet" min="0.01" step="0.01" value="{{ '%g'|format(last) }}"
@@ -18,9 +22,8 @@
 <div class="page-head">
   <div>
     <h1>Casino</h1>
-    <p class="muted">Slots and blackjack for {{ CURRENCY }}. The house has a small edge, so over time you'll lose a
-      little more than you win. Everything lost here goes into the <a href="{{ url_for('lottery') }}">weekly lottery
-      pot</a>.</p>
+    <p class="muted">Slots, blackjack, plinko, mines, hi-lo, and tower for {{ CURRENCY }}. All games pay back around 90% over time; net house
+      profit goes into the <a href="{{ url_for('lottery') }}">weekly lottery pot</a>.</p>
   </div>
   <a class="btn btn-small btn-ghost" href="{{ url_for('balance_history') }}">Balance history →</a>
 </div>
@@ -61,7 +64,7 @@
         <tr><td>Any two {{ cherry_emoji }}</td><td class="num">{{ two_cherries }}×</td></tr>
         <tr><td>{{ cherry_emoji }} on the first reel</td><td class="num">Bet back</td></tr>
       </table>
-      <p class="muted small">Payouts include your bet. Over time the machine pays back about 96% of what's bet.</p>
+      <p class="muted small">Payouts include your bet. Over time the machine pays back about 90% of what's bet.</p>
     </details>
   </div>
 
@@ -117,11 +120,233 @@
       <summary>Rules</summary>
       <ul class="muted small">
         <li>Get closer to 21 than the dealer without going over. Face cards are 10, aces are 1 or 11.</li>
-        <li>Blackjack (an ace and a 10-value card) pays 3 to 2. Other wins pay 1 to 1, and ties give your bet back.</li>
+        <li>Blackjack (an ace and a 10-value card) pays 2.2× (6 to 5). Other wins pay 1.8× (4 to 5), and ties give your bet back (~90% overall payback).</li>
         <li>The dealer draws until reaching 17 or more, and checks for blackjack before you play.</li>
         <li>You can double your bet on your first two cards to get exactly one more card. No splitting or insurance.</li>
         <li>Six decks, shuffled fresh for every hand. A hand you leave unfinished waits for you and counts at its bet on the leaderboard.</li>
       </ul>
+    </details>
+  </div>
+
+  <div class="card" id="plinko" data-plinko-tables='{{ PLINKO_TABLES|tojson }}'>
+    <h2>Plinko</h2>
+    <div class="plinko-stage">
+      <canvas class="plinko-board" width="320" height="220" data-plinko-canvas aria-label="Plinko board"></canvas>
+      <div class="plinko-buckets" data-plinko-buckets>
+        {% for mult in PLINKO_TABLES[last_plinko_risk] %}
+          <span class="plinko-bucket {{ 'hi' if mult >= 5 else ('mid' if mult >= 1 else 'lo') }}{{ ' hit' if last_plinko and last_plinko.bucket == loop.index0 }}" data-bucket="{{ loop.index0 }}">{{ '%g'|format(mult) }}×</span>
+        {% endfor %}
+      </div>
+    </div>
+    <p class="slot-result {{ last_plinko.tone if last_plinko }}" data-plinko-result aria-live="polite">{{ last_plinko.message if last_plinko }}</p>
+    {% if user %}
+      <form method="post" action="{{ url_for('casino_plinko') }}" class="stack casino-bet" data-plinko-form>
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="row">
+          <div class="field">
+            <span>Bet <em class="muted">(Ⓜ<span data-slots-cash>{{ slots_cash|money }}</span> own cash)</em></span>
+            <div class="amount-box">
+              <span class="prefix" aria-hidden="true">Ⓜ</span>
+              <input type="number" name="bet" min="0.01" step="0.01" value="{{ '%g'|format(last_bets.plinko) }}"
+                     inputmode="decimal" required aria-label="Plinko bet amount" {{ 'disabled' if closed or overdue_message }}>
+            </div>
+          </div>
+          <label class="field"><span>Risk</span>
+            <select name="risk" data-plinko-risk {{ 'disabled' if closed or overdue_message }}>
+              <option value="low" {{ 'selected' if last_plinko_risk == 'low' }}>Low (up to 5×)</option>
+              <option value="medium" {{ 'selected' if last_plinko_risk == 'medium' }}>Medium (up to 10×)</option>
+              <option value="high" {{ 'selected' if last_plinko_risk == 'high' }}>High (up to 30×)</option>
+            </select>
+          </label>
+        </div>
+        <button class="btn btn-block btn-lg btn-gold" {{ 'disabled' if closed or overdue_message }}>Drop ball</button>
+      </form>
+    {% else %}
+      <a class="btn btn-block" href="{{ url_for('login', next=url_for('casino_page')) }}">Log in to play</a>
+    {% endif %}
+    <details class="casino-rules">
+      <summary>How Plinko works</summary>
+      <p class="muted small">The ball drops through 8 rows of pegs, bouncing left or right 50/50 at each peg into one of 9 buckets. All risk levels pay back ~90% over time.</p>
+    </details>
+  </div>
+
+  <div class="card" id="mines" data-mines-reveal-url="{{ url_for('casino_mines_reveal') }}" data-mines-cashout-url="{{ url_for('casino_mines_cashout') }}" data-csrf="{{ csrf_token() }}">
+    <div class="card-head">
+      <h2>Mines</h2>
+      {% if mines %}<span class="muted small" data-mines-meta>Bet Ⓜ{{ mines.bet|money }} · {{ mines.mine_count }} mines</span>
+      {% else %}<span class="muted small" data-mines-meta>5×5 grid · ~90% payback</span>{% endif %}
+    </div>
+    <div class="mines-grid" data-mines-grid data-active="{{ '1' if mines and not mines.done else '0' }}">
+      {% for i in range(MINES_TILES) %}
+        {% set is_rev = mines and i in mines.revealed %}
+        {% set is_mine = mines and mines.done and i in mines.mines %}
+        {% set is_hit = mines and mines.done and mines.hit == i %}
+        <button type="button" class="mine-tile {{ 'safe' if is_rev }} {{ 'boom' if is_hit else ('mine' if is_mine) }}"
+                data-mine-tile="{{ i }}"
+                {{ 'disabled' if (not mines) or mines.done or is_rev }}>
+          {%- if is_hit -%}💥{%- elif is_mine -%}💣{%- elif is_rev -%}💎{%- else -%}·{%- endif -%}
+        </button>
+      {% endfor %}
+    </div>
+    <p class="slot-result {{ mines.tone if mines }}" data-mines-result aria-live="polite">{{ mines.message if mines else 'Pick a bet and number of mines to start.' }}</p>
+    {% if user %}
+      <div class="mines-actions" data-mines-cashout-wrap {{ '' if mines and not mines.done else 'hidden' }}>
+        <form method="post" action="{{ url_for('casino_mines_cashout') }}" data-mines-cashout-form>
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <button class="btn btn-block btn-lg btn-buy" data-mines-cashout-btn {{ '' if mines and mines.can_cashout else 'disabled' }}>
+            {% if mines and mines.can_cashout %}Cash out Ⓜ{{ mines.cashout_value|money }} ({{ '%.2f'|format(mines.mult) }}×){% else %}Reveal a safe tile to cash out{% endif %}
+          </button>
+        </form>
+      </div>
+      <form method="post" action="{{ url_for('casino_mines_start') }}" class="stack casino-bet" data-mines-start-form {{ 'hidden' if mines and not mines.done }}>
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="row">
+          <div class="field">
+            <span>Bet <em class="muted">(Ⓜ<span data-slots-cash>{{ slots_cash|money }}</span> own cash)</em></span>
+            <div class="amount-box">
+              <span class="prefix" aria-hidden="true">Ⓜ</span>
+              <input type="number" name="bet" min="0.01" step="0.01" value="{{ '%g'|format(last_bets.mines) }}"
+                     inputmode="decimal" required aria-label="Mines bet amount" {{ 'disabled' if closed or overdue_message }}>
+            </div>
+          </div>
+          <label class="field"><span>Mines</span>
+            <select name="mines" {{ 'disabled' if closed or overdue_message }}>
+              {% for m in MINES_PRESETS %}
+                <option value="{{ m }}" {{ 'selected' if m == last_mines_count }}>{{ m }} mines</option>
+              {% endfor %}
+            </select>
+          </label>
+        </div>
+        <button class="btn btn-block btn-lg btn-brand" {{ 'disabled' if closed or overdue_message }}>Start board</button>
+      </form>
+    {% else %}
+      <a class="btn btn-block" href="{{ url_for('login', next=url_for('casino_page')) }}">Log in to play</a>
+    {% endif %}
+    <details class="casino-rules">
+      <summary>How Mines works</summary>
+      <p class="muted small">Hidden mines are placed randomly on the 5×5 board. Each safe diamond increases your multiplier (~90% payback at every step). Cash out after any safe tile, or hit a mine and lose the bet.</p>
+    </details>
+  </div>
+
+  <div class="card" id="hilo" data-hilo-guess-url="{{ url_for('casino_hilo_guess') }}" data-csrf="{{ csrf_token() }}">
+    <div class="card-head">
+      <h2>Hi-Lo</h2>
+      {% if hilo %}<span class="muted small" data-hilo-meta>Bet Ⓜ{{ hilo.bet|money }} · {{ '%.2f'|format(hilo.mult) }}×</span>
+      {% else %}<span class="muted small" data-hilo-meta>Card streak · ~90% payback</span>{% endif %}
+    </div>
+    <div class="hilo-stage" data-hilo-cards>
+      {% if hilo %}
+        {% for c in hilo.cards %}
+          <span class="playing-card {{ 'red' if c.red }}{{ ' hilo-cur' if loop.last }}">{{ c.rank }}<small>{{ c.suit }}</small></span>
+        {% endfor %}
+      {% else %}
+        <span class="playing-card back" aria-label="Hidden card"></span>
+      {% endif %}
+    </div>
+    <p class="slot-result {{ hilo.tone if hilo }}" data-hilo-result aria-live="polite">{{ hilo.message if hilo else 'Place a bet to draw your starting card.' }}</p>
+    {% if user %}
+      <div class="hilo-play" data-hilo-play {{ '' if hilo and not hilo.done else 'hidden' }}>
+        <div class="row-actions hilo-btns" data-hilo-options>
+          {% if hilo and not hilo.done %}
+            {% for opt in hilo.options %}
+              <button type="button" class="btn {{ 'btn-buy' if opt.key == 'high' else ('btn-sell' if opt.key == 'low' else 'btn-gold') }}" data-hilo-choice="{{ opt.key }}">
+                {{ opt.label }} ({{ '%.2f'|format(opt.step_mult) }}×)
+              </button>
+            {% endfor %}
+          {% endif %}
+        </div>
+        <form method="post" action="{{ url_for('casino_hilo_cashout') }}" data-hilo-cashout-form style="margin-top: 8px;">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <button class="btn btn-block btn-ghost" data-hilo-cashout-btn {{ '' if hilo and hilo.can_cashout else 'disabled' }}>
+            {% if hilo and hilo.can_cashout %}Cash out Ⓜ{{ hilo.cashout_value|money }} ({{ '%.2f'|format(hilo.mult) }}×){% else %}Win 1 guess to cash out{% endif %}
+          </button>
+        </form>
+      </div>
+      <form method="post" action="{{ url_for('casino_hilo_start') }}" class="stack casino-bet" data-hilo-start-form {{ 'hidden' if hilo and not hilo.done }}>
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="field">
+          <span>Bet <em class="muted">(Ⓜ<span data-slots-cash>{{ slots_cash|money }}</span> own cash)</em></span>
+          <div class="amount-box">
+            <span class="prefix" aria-hidden="true">Ⓜ</span>
+            <input type="number" name="bet" min="0.01" step="0.01" value="{{ '%g'|format(last_bets.hilo) }}"
+                   inputmode="decimal" required aria-label="Hi-Lo bet amount" {{ 'disabled' if closed or overdue_message }}>
+          </div>
+        </div>
+        <button class="btn btn-block btn-lg btn-brand" {{ 'disabled' if closed or overdue_message }}>Deal card</button>
+      </form>
+    {% else %}
+      <a class="btn btn-block" href="{{ url_for('login', next=url_for('casino_page')) }}">Log in to play</a>
+    {% endif %}
+    <details class="casino-rules">
+      <summary>How Hi-Lo works</summary>
+      <p class="muted small">Ace is lowest (1) and King is highest (13). Guess whether the next card is higher or lower (ties win on 2–Q; on A or K you can bet Same for 11.7×). Chain guesses to multiply your payout (~90% payback per guess) and cash out anytime.</p>
+    </details>
+  </div>
+
+  <div class="card" id="tower" data-tower-pick-url="{{ url_for('casino_tower_pick') }}" data-csrf="{{ csrf_token() }}">
+    <div class="card-head">
+      <h2>Tower (Doors)</h2>
+      {% if tower %}<span class="muted small" data-tower-meta>Bet Ⓜ{{ tower.bet|money }} · {{ tower.mode|title }}</span>
+      {% else %}<span class="muted small" data-tower-meta>8 rows · ~90% payback</span>{% endif %}
+    </div>
+    <div class="tower-board" data-tower-board data-active="{{ '1' if tower and not tower.done else '0' }}">
+      {% for r in range(TOWER_ROWS - 1, -1, -1) %}
+        {% set is_cur = tower and (not tower.done) and tower.row == r %}
+        {% set is_cleared = tower and tower.row > r %}
+        {% set picked = tower.picks[r] if tower and r < tower.picks|length else none %}
+        {% set bombs = tower.rows[r] if tower and tower.done and r < tower.rows|length else [] %}
+        <div class="tower-row {{ 'current' if is_cur }} {{ 'cleared' if is_cleared }}" data-tower-row="{{ r }}">
+          <span class="tower-lvl">{{ r + 1 }}</span>
+          {% for d in range(TOWER_DOORS) %}
+            {% set is_hit = tower and tower.done and tower.hit == [r, d] %}
+            {% set is_bomb = d in bombs %}
+            {% set is_safe_pick = picked == d and not is_hit %}
+            <button type="button" class="tower-door {{ 'safe' if is_safe_pick }} {{ 'boom' if is_hit else ('bomb' if is_bomb) }}"
+                    data-tower-door="{{ d }}"
+                    {{ 'disabled' if not is_cur }}>
+              {%- if is_hit -%}💥{%- elif is_bomb -%}💣{%- elif is_safe_pick -%}🚪✓{%- else -%}🚪{%- endif -%}
+            </button>
+          {% endfor %}
+        </div>
+      {% endfor %}
+    </div>
+    <p class="slot-result {{ tower.tone if tower }}" data-tower-result aria-live="polite">{{ tower.message if tower else 'Pick a bet and mode to climb the 8-row tower.' }}</p>
+    {% if user %}
+      <div class="mines-actions" data-tower-cashout-wrap {{ '' if tower and not tower.done else 'hidden' }}>
+        <form method="post" action="{{ url_for('casino_tower_cashout') }}" data-tower-cashout-form>
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <button class="btn btn-block btn-lg btn-buy" data-tower-cashout-btn {{ '' if tower and tower.can_cashout else 'disabled' }}>
+            {% if tower and tower.can_cashout %}Cash out Ⓜ{{ tower.cashout_value|money }} ({{ '%g'|format(tower.mult) }}×){% else %}Clear row 1 to cash out{% endif %}
+          </button>
+        </form>
+      </div>
+      <form method="post" action="{{ url_for('casino_tower_start') }}" class="stack casino-bet" data-tower-start-form {{ 'hidden' if tower and not tower.done }}>
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="row">
+          <div class="field">
+            <span>Bet <em class="muted">(Ⓜ<span data-slots-cash>{{ slots_cash|money }}</span> own cash)</em></span>
+            <div class="amount-box">
+              <span class="prefix" aria-hidden="true">Ⓜ</span>
+              <input type="number" name="bet" min="0.01" step="0.01" value="{{ '%g'|format(last_bets.tower) }}"
+                     inputmode="decimal" required aria-label="Tower bet amount" {{ 'disabled' if closed or overdue_message }}>
+            </div>
+          </div>
+          <label class="field"><span>Mode</span>
+            <select name="mode" {{ 'disabled' if closed or overdue_message }}>
+              {% for mk, mv in TOWER_MODES.items() %}
+                <option value="{{ mk }}" {{ 'selected' if mk == last_tower_mode }}>{{ mv.label }}</option>
+              {% endfor %}
+            </select>
+          </label>
+        </div>
+        <button class="btn btn-block btn-lg btn-brand" {{ 'disabled' if closed or overdue_message }}>Start climb</button>
+      </form>
+    {% else %}
+      <a class="btn btn-block" href="{{ url_for('login', next=url_for('casino_page')) }}">Log in to play</a>
+    {% endif %}
+    <details class="casino-rules">
+      <summary>How Tower works</summary>
+      <p class="muted small">Climb 8 rows of 3 doors. Easy has 2 safe doors per row (1.35× each); Hard has 1 safe door per row (2.70× each). Cash out after any row, or reach the top!</p>
     </details>
   </div>
 </div>
@@ -139,7 +364,7 @@
     <tbody>
     {% for r in recent %}
       <tr>
-        <td data-label="Game">{{ 'Slots' if r.game == 'slots' else 'Blackjack' }}</td>
+        <td data-label="Game">{{ {'slots': 'Slots', 'blackjack': 'Blackjack', 'plinko': 'Plinko', 'mines': 'Mines', 'hilo': 'Hi-Lo', 'tower': 'Tower'}.get(r.game, r.game|title) }}</td>
         <td data-label="Result">{{ {'blackjack': 'Blackjack', 'win': 'Win', 'push': 'Push', 'lose': 'Loss'}[r.result] or r.result }}</td>
         <td class="num" data-label="Bet">Ⓜ{{ r.bet|money }}</td>
         <td class="num {{ 'up' if r.payout > r.bet else ('down' if r.payout < r.bet else '') }}" data-label="Paid">Ⓜ{{ r.payout|money }}</td>

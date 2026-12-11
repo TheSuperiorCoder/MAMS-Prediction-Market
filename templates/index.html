@@ -95,13 +95,17 @@
 {% endif %}
 
 <div class="toolbar" id="market-filters">
-  <div class="tabs" role="group" aria-label="Status">
-    {% for key, label in tabs %}
-      <a href="{{ url_for('index', status=key, cat=cat or None) }}" data-status="{{ key }}" class="tab {{ 'active' if status == key }}" aria-pressed="{{ 'true' if status == key else 'false' }}">{{ label }}</a>
-    {% endfor %}
+  <div class="toolbar-top">
+    <div class="tabs" role="group" aria-label="Status">
+      {% for key, label in tabs %}
+        <a href="{{ url_for('index', status=key, cat=cat or None) }}" data-status="{{ key }}" class="tab {{ 'active' if status == key }}" aria-pressed="{{ 'true' if status == key else 'false' }}">{{ label }}</a>
+      {% endfor %}
+    </div>
+    <input type="search" id="market-search" class="market-search" placeholder="Search markets…" aria-label="Search markets" autocomplete="off">
   </div>
   <div class="rail chips" role="group" aria-label="Topic">
     <a href="{{ url_for('index', status=status) }}" data-cat="" class="chip {{ 'active' if not cat }}" aria-pressed="{{ 'false' if cat else 'true' }}">All topics</a>
+    {% if user %}<button type="button" data-starred-only class="chip" aria-pressed="false">★ Starred</button>{% endif %}
     {% for c in CATEGORIES %}
       <a href="{{ url_for('index', status=status, cat=c) }}" data-cat="{{ c }}" class="chip {{ 'active' if cat == c }}" aria-pressed="{{ 'true' if cat == c else 'false' }}">{{ c }}</a>
     {% endfor %}
@@ -111,10 +115,23 @@
 <div class="grid" id="market-grid">
   {% for b in markets %}
     {% set live = b.state in ('open', 'closed', 'proposed', 'disputed') %}
-    <div class="card market-card rise" data-state="{{ b.state }}" data-cat="{{ b.m.category }}" style="--i: {{ loop.index0 }}" {{ '' if b.m.id in visible else 'hidden' }}>
+    <div class="card market-card rise{{ ' is-starred' if b.m.id in starred_ids }}" data-state="{{ b.state }}" data-cat="{{ b.m.category }}" style="--i: {{ loop.index0 }}" {{ '' if b.m.id in visible else 'hidden' }}>
       <div class="card-meta">
         <span class="meta-left"><span class="tag">{{ b.m.category }}</span>{% if b.m.featured %}<span class="featured" title="Featured by the admins">★ Featured</span>{% endif %}</span>
-        {{ status_pill(b) }}
+        <span class="meta-right">
+          {{ status_pill(b) }}
+          {% if user %}
+          <form method="post" action="{{ url_for('toggle_star_market', mid=b.m.id) }}" class="star-form" data-star-form>
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <input type="hidden" name="next" value="{{ request.full_path }}">
+            <button type="submit" class="star-btn" aria-pressed="{{ 'true' if b.m.id in starred_ids else 'false' }}"
+                    title="{{ 'Unstar market' if b.m.id in starred_ids else 'Star market (pins to top)' }}">
+              <span aria-hidden="true">{{ '★' if b.m.id in starred_ids else '☆' }}</span>
+              <span class="sr-only">{{ 'Unstar' if b.m.id in starred_ids else 'Star' }} {{ b.m.question }}</span>
+            </button>
+          </form>
+          {% endif %}
+        </span>
       </div>
       <h3><a class="stretch" href="{{ url_for('market', mid=b.m.id) }}">{{ b.m.question }}</a></h3>
       {% if b.moving_line %}

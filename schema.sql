@@ -10,7 +10,10 @@ CREATE TABLE IF NOT EXISTS users (
     is_admin      INTEGER NOT NULL DEFAULT 0,
     last_bonus    TEXT,
     created_at    TEXT NOT NULL,
-    session_gen   INTEGER NOT NULL DEFAULT 0   -- bump to sign the user out everywhere
+    session_gen        INTEGER NOT NULL DEFAULT 0,   -- bump to sign the user out everywhere
+    profile_title      TEXT NOT NULL DEFAULT '',
+    profile_avatar     TEXT NOT NULL DEFAULT '',
+    profile_name_color TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS login_challenges (
@@ -389,7 +392,8 @@ CREATE TABLE IF NOT EXISTS lottery_draws (
     pot           REAL NOT NULL DEFAULT 2000,
     ticket_sales  REAL NOT NULL DEFAULT 0,
     fee_inflows   REAL NOT NULL DEFAULT 0,
-    casino_inflows REAL NOT NULL DEFAULT 0,        -- what players lost at the casino
+    casino_inflows REAL NOT NULL DEFAULT 0,
+    casino_net     REAL NOT NULL DEFAULT 0,        -- what players lost at the casino
     admin_adjust  REAL NOT NULL DEFAULT 0,
     winning_code  TEXT,                            -- e.g. '472', revealed when drawn
     jackpot_paid  REAL NOT NULL DEFAULT 0,
@@ -449,3 +453,16 @@ CREATE TABLE IF NOT EXISTS casino_games (
 );
 CREATE INDEX IF NOT EXISTS idx_casino_games_user ON casino_games(user_id, id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_casino_one_open_hand ON casino_games(user_id) WHERE status = 'open';
+
+-- Per-user starred markets (pinned to the top of the user's Markets page).
+CREATE TABLE IF NOT EXISTS market_stars (
+    user_id    INTEGER NOT NULL REFERENCES users(id),
+    market_id  INTEGER NOT NULL REFERENCES markets(id),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, market_id)
+);
+CREATE INDEX IF NOT EXISTS idx_market_stars_user ON market_stars(user_id, created_at);
+
+-- Composite indexes for frequent hot-path lookups.
+CREATE INDEX IF NOT EXISTS idx_lottery_tickets_draw_status ON lottery_tickets(draw_id, status);
+CREATE INDEX IF NOT EXISTS idx_casino_games_user_game_status ON casino_games(user_id, game, status);

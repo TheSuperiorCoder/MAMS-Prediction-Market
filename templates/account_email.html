@@ -1,15 +1,78 @@
 {% extends "base.html" %}
+{% from "_ui.html" import avatar_icon %}
 {% block title %}Profile · MAMS Prediction Market{% endblock %}
 {% block content %}
 <div class="page-head">
   <div>
     <h1>Profile</h1>
-    <p class="muted">Manage your display name, email address, and password.</p>
+    <p class="muted">Customize your title and profile picture, or manage your display name, email, and password.</p>
   </div>
   {% if current %}
   <a class="btn btn-small btn-ghost" href="{{ url_for('portfolio') }}">← Portfolio</a>
   {% endif %}
 </div>
+
+{% if custom %}
+<div class="card appearance-card" id="appearance">
+  <div class="card-head">
+    <h2>Titles, Profile Pictures &amp; Name Colors</h2>
+    <span class="muted small">{{ custom.unlocked_count }} achievement{{ '' if custom.unlocked_count == 1 else 's' }} unlocked · <a href="{{ url_for('public_profile', username=user.username) }}">View public profile →</a></span>
+  </div>
+  <p class="muted small">Shown on the <a href="{{ url_for('leaderboard') }}">Leaderboard</a> and your public profile. Every picture, title, and name color has its own unique challenge.</p>
+  <form method="post" action="{{ url_for('customize_profile') }}" class="stack appearance-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <div class="field">
+      <span>Profile Picture</span>
+      <div class="avatar-grid" role="radiogroup" aria-label="Profile picture">
+        {% for a in custom.avatars %}
+          <label class="avatar-opt {{ 'locked' if not a.unlocked }}" title="{{ a.label }} — {{ a.req }}">
+            <input type="radio" name="profile_avatar" value="{{ a.key }}" {{ 'checked' if a.selected }} {{ 'disabled' if not a.unlocked }}>
+            <span class="avatar-tile">
+              <span class="avatar-glyph avatar" aria-hidden="true">{{ avatar_icon(a.key, user.username) }}</span>
+              <span class="avatar-name">{{ a.label }}</span>
+              <span class="avatar-req">{{ a.req if a.unlocked else '🔒 ' ~ a.req }}</span>
+            </span>
+          </label>
+        {% endfor %}
+      </div>
+    </div>
+    <div class="field">
+      <span>Title <em class="muted">(all titles must be earned)</em></span>
+      <div class="title-grid" role="radiogroup" aria-label="Title">
+        {% for t in custom.titles %}
+          <label class="title-opt {{ 'locked' if not t.unlocked }}" title="{{ t.req }}">
+            <input type="radio" name="profile_title" value="{{ t.key }}" {{ 'checked' if t.selected }} {{ 'disabled' if not t.unlocked }}>
+            <span class="title-tile">
+              <span class="title-pill tc-{{ t.color }}">{{ t.label }}</span>
+              <span class="title-req">{{ t.req if t.unlocked else '🔒 ' ~ t.req }}</span>
+            </span>
+          </label>
+        {% endfor %}
+      </div>
+    </div>
+    <div class="field">
+      <span>Name Color</span>
+      <div class="nc-grid" role="radiogroup" aria-label="Name color">
+        {% for nc in custom.name_colors %}
+          <label class="title-opt {{ 'locked' if not nc.unlocked }}" title="{{ nc.req }}">
+            <input type="radio" name="profile_name_color" value="{{ nc.key }}" {{ 'checked' if nc.selected }} {{ 'disabled' if not nc.unlocked }}>
+            <span class="title-tile">
+              <strong class="nc-sample {{ nc.cls }}">{{ user.username }}</strong>
+              <span class="title-req">{{ nc.label }} · {{ nc.req if nc.unlocked else '🔒 ' ~ nc.req }}</span>
+            </span>
+          </label>
+        {% endfor %}
+      </div>
+    </div>
+    <div class="row-actions">
+      <button class="btn">Save appearance</button>
+      {% if custom.cur_title %}
+      <button class="btn btn-ghost" name="clear_title" value="1">Clear title</button>
+      {% endif %}
+    </div>
+  </form>
+</div>
+{% endif %}
 
 <div class="card settings-card" id="name">
   <h2>Name</h2>

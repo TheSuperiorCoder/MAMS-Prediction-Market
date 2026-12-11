@@ -206,6 +206,8 @@ def connect():
     db = sqlite3.connect(DB_PATH, isolation_level=None, timeout=10)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys = ON")
+    db.execute("PRAGMA temp_store = MEMORY")
+    db.execute("PRAGMA cache_size = -16000")
     return db
 
 
@@ -343,7 +345,10 @@ NEW_COLUMNS = {
               ("email", "TEXT"), ("email_verified", "INTEGER NOT NULL DEFAULT 0"),
               # email_canonical: the email with dots/+tags/aliases removed (security.normalize_email), so one
               # mailbox is one account. held: read-only until an admin approves (see user_risk).
-              ("email_canonical", "TEXT"), ("held", "INTEGER NOT NULL DEFAULT 0")],
+              ("email_canonical", "TEXT"), ("held", "INTEGER NOT NULL DEFAULT 0"),
+              ("profile_title", "TEXT NOT NULL DEFAULT ''"),
+              ("profile_avatar", "TEXT NOT NULL DEFAULT ''"),
+              ("profile_name_color", "TEXT NOT NULL DEFAULT ''")],
     "comments": [("hidden", "INTEGER NOT NULL DEFAULT 0")],
     "login_challenges": [("email", "TEXT")],  # the address being confirmed
     "markets": [("rules_source", "TEXT NOT NULL DEFAULT ''"), ("rules_otherwise", "TEXT NOT NULL DEFAULT ''"),
@@ -372,7 +377,8 @@ NEW_COLUMNS = {
     "trades": [("via", "TEXT"), ("side", "TEXT NOT NULL DEFAULT 'for'")],
     "limit_orders": [("side", "TEXT NOT NULL DEFAULT 'for'"), ("target_line", "REAL")],
     "lottery_draws": [("market_id", "INTEGER REFERENCES markets(id)"),
-                      ("casino_inflows", "REAL NOT NULL DEFAULT 0")],  # what players lost at the casino
+                      ("casino_inflows", "REAL NOT NULL DEFAULT 0"),
+                      ("casino_net", "REAL NOT NULL DEFAULT 0")],  # net house profit (bet - payout) this draw
     # min_score: an offer only borrowers with at least this credit score may take
     "loans": [("min_score", "INTEGER"),
               # late_at: when the first late fee was added; penalty: all late fees so far; late_fees: how many
@@ -945,26 +951,61 @@ def quote_moving_line_bet(m, side, stake, balance=None, fee=0.0):
     }
 
 
-def liquidate_line_bets(m, bets):
+def own_other_same_side_stake(db, user_id, market_id, side, exclude_bet_id=None):
+    """Total stake of `user_id`'s OTHER open Moving-Line bets on the same side of `market_id`.
+    Excluded from early cash-out pricing so a player can't pump their own bet with a second bet."""
+    if exclude_bet_id is not None:
+        return float(db.execute(
+            "SELECT COALESCE(SUM(stake), 0) FROM line_bets "
+            "WHERE user_id = ? AND market_id = ? AND side = ? AND status = 'open' AND id != ?",
+            (user_id, market_id, side, exclude_bet_id),
+        ).fetchone()[0])
+    return float(db.execute(
+        "SELECT COALESCE(SUM(stake), 0) FROM line_bets "
+        "WHERE user_id = ? AND market_id = ? AND side = ? AND status = 'open'",
+        (user_id, market_id, side),
+    ).fetchone()[0])
+
+
+def market_line_net_cash(db, market_id):
+    """Total stakes put into `market_id`'s moving-line bets minus cash-outs already paid out."""
+    row = db.execute(
+        "SELECT COALESCE(SUM(stake), 0) - COALESCE(SUM(CASE WHEN status = 'cashed_out' THEN payout ELSE 0 END), 0) "
+        "FROM line_bets WHERE market_id = ?",
+        (market_id,),
+    ).fetchone()
+    return max(0.0, cents(row[0]))
+
+
+def liquidate_line_bets(m, bets, net_cash_in=None):
     """What cashing out all of `bets` (one player's open bets in market m) would pay right now, before any late fee.
     Each cash-out moves the line back and lowers the rest, so they're cashed one after another, best first: this is
     what the player could actually get, not the sum of each bet's value on its own."""
     state = dict(m)
     left, total = list(bets), 0.0
+    rem_cash = net_cash_in
     while left:
-        quotes = [(quote_moving_line_cashout(state, b), b) for b in left]
+        quotes = []
+        for b in left:
+            other = sum(float(x["stake"]) for x in left if x is not b and x["side"] == b["side"])
+            quotes.append((quote_moving_line_cashout(state, b, own_other_stake=other, net_cash_in=rem_cash), b))
         q, best = max(quotes, key=lambda x: x[0]["gross"])
         total += q["gross"]
+        if rem_cash is not None:
+            rem_cash = max(0.0, cents(rem_cash - q["gross"]))
         state["ou_line"] = q["new_line"]
         left.remove(best)
     return cents(total)
 
 
-def quote_moving_line_cashout(m, bet, move_line=True):
+def quote_moving_line_cashout(m, bet, move_line=True, own_other_stake=0.0, net_cash_in=None):
     """Formula-based early cash-out value for an open Moving-Line bet.
     Evaluates win probability on a logistic curve scaled by 5 * line_step using the exit midpoint.
-    Never pays more than the stake: anyone can push the line with a second bet (or a second account), so paying a
-    profit here would let them make risk-free coins. Profit only comes from winning when the market resolves."""
+    Allows legitimate early profit when OTHER traders move the line in your favor, while staying
+    strictly zero-sum / anti-arbitrage across any number of accounts:
+      1. Subtracts the user's own other same-side open bets (`own_other_stake`) so you can't self-pump.
+      2. Caps early profit at what the pushing stake loses (`profit_cap`) and at the market's
+         remaining `net_cash_in`, so colluding accounts can never extract more than was put in."""
     cur = exact_line(m["ou_line"])
     step = float(m["line_step"])
     lo, hi = m["line_min"], m["line_max"]
@@ -973,12 +1014,25 @@ def quote_moving_line_cashout(m, bet, move_line=True):
     side = bet["side"]
     delta = step * (stake / 100.0) if move_line else 0.0
     new_line = clamp_line(cur - delta if side == "over" else cur + delta, lo, hi)
-    mid = (cur + new_line) / 2.0
+    own_push = step * (max(0.0, float(own_other_stake)) / 100.0)
+    eff_cur = clamp_line(cur - own_push if side == "over" else cur + own_push, lo, hi)
+    eff_new = clamp_line(eff_cur - delta if side == "over" else eff_cur + delta, lo, hi)
+    mid = (eff_cur + eff_new) / 2.0
     diff = (mid - locked) if side == "over" else (locked - mid)
     sigma = max(0.5, 5.0 * step)
     z = max(-30.0, min(30.0, diff / sigma))
     p_win = 1.0 / (1.0 + math.exp(-z))
-    gross = min(cents(stake), floor_cents(2.0 * stake * p_win))
+    if diff <= 0:
+        gross = floor_cents(2.0 * stake * p_win)
+    else:
+        delta_self = step * (stake / 100.0)
+        s_push = (diff / step) * 100.0 if step > 0 else 0.0
+        profit_self = stake * (2.0 * p_win - 1.0)
+        z_self = max(-30.0, min(30.0, delta_self / sigma))
+        profit_cap = s_push * (2.0 / (1.0 + math.exp(-z_self)) - 1.0)
+        gross = floor_cents(stake + min(profit_self, profit_cap))
+    if net_cash_in is not None:
+        gross = min(gross, floor_cents(max(0.0, float(net_cash_in))))
     late = min(late_fee(2.0 * stake, p_win, late_multiplier(m), buy=False), gross) if (move_line and gross >= 0.01) else 0.0
     return {"gross": gross, "late": late, "net": cents(gross - late), "p_win": p_win, "new_line": new_line}
 
@@ -1517,8 +1571,9 @@ def _open_book_values(db, user_id):
                               f"WHERE status = 'open' AND market_id IN ({ph})" + mine.replace("p.", ""),
                               mids + list(args)):
             groups.setdefault((bet["user_id"], bet["market_id"]), []).append(bet)
+        net_cash_by_mid = {mid: market_line_net_cash(db, mid) for mid in {m for _, m in groups}}
         for (uid, mid), bets in groups.items():
-            result.setdefault(uid, {})[mid] = liquidate_line_bets(ml_markets[mid], bets)
+            result.setdefault(uid, {})[mid] = liquidate_line_bets(ml_markets[mid], bets, net_cash_in=net_cash_by_mid[mid])
     return result
 
 
@@ -2834,7 +2889,9 @@ def cashout_line_bet(db, user_id, bet_id, min_net=None):
             raise TradeError(block)
         outs = get_outcomes(db, m["id"])
         user = db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
-        q = quote_moving_line_cashout(m, bet, move_line=True)
+        other = own_other_same_side_stake(db, user_id, m["id"], bet["side"], exclude_bet_id=bet_id)
+        q = quote_moving_line_cashout(m, bet, move_line=True, own_other_stake=other,
+                                      net_cash_in=market_line_net_cash(db, m["id"]))
         if min_net is not None and q["net"] < min_net - 0.005:
             raise TradeError(f"The line moved since you loaded the page, so this bet now pays Ⓜ{q['net']:,.2f} instead "
                              f"of Ⓜ{min_net:,.2f}. Nothing was sold; check the new value and try again.")
@@ -3268,7 +3325,7 @@ def delete_market(db, market_id):
                    (market_id,))
         db.execute("UPDATE proposals SET market_id = NULL WHERE market_id = ?", (market_id,))
         db.execute("UPDATE lottery_draws SET market_id = NULL WHERE market_id = ?", (market_id,))
-        for table in ("line_bets", "limit_orders", "trades", "price_history", "comments", "market_blocks", "market_entries",
+        for table in ("market_stars", "line_bets", "limit_orders", "trades", "price_history", "comments", "market_blocks", "market_entries",
                       "disputes", "clarifications", "outcomes"):
             db.execute(f"DELETE FROM {table} WHERE market_id = ?", (market_id,))
         db.execute("DELETE FROM markets WHERE id = ?", (market_id,))
@@ -3330,12 +3387,8 @@ def load_user_and_check_csrf():
         elif g.user["id"] == g.owner_id and not g.user["is_admin"]:
             db.execute("UPDATE users SET is_admin = 1 WHERE id = ?", (g.user["id"],))  # owner is always admin
             g.user = db.execute("SELECT * FROM users WHERE id = ?", (g.user["id"],)).fetchone()
-    if request.endpoint not in PWA_ENDPOINTS:
-        finalize_due(get_db())
-        collect_overdue_loans(get_db())
-        maybe_check_stocks(get_db())
-        settle_black_friday(get_db())
-        settle_due_lottery(get_db())
+    if request.endpoint not in PWA_ENDPOINTS and request.endpoint not in HOUSEKEEPING_SKIP:
+        _run_housekeeping(get_db())
     if request.method == "POST":
         token = request.form.get("csrf_token", "")
         if not token or not secrets.compare_digest(token, session.get("_csrf", "")):
@@ -3346,6 +3399,25 @@ def load_user_and_check_csrf():
 EMAIL_EXEMPT = {"account_email", "logout", "static", "how_it_works", "manifest", "service_worker", "offline"}
 # files the browser fetches on its own (app install, offline support): no per-request bookkeeping needed
 PWA_ENDPOINTS = {"static", "manifest", "service_worker", "offline"}
+# fast interactive API/toggle endpoints that don't need periodic settlement scans
+HOUSEKEEPING_SKIP = {"quote", "casino_slots", "casino_plinko", "casino_mines_start", "casino_mines_reveal",
+                     "casino_mines_cashout", "casino_hilo_start", "casino_hilo_guess", "casino_hilo_cashout",
+                     "casino_tower_start", "casino_tower_pick", "casino_tower_cashout", "toggle_star_market"}
+HOUSEKEEPING_TTL = 15.0  # seconds between periodic settlement scans in production (tests always run immediately)
+_housekeeping_last = {}
+
+
+def _run_housekeeping(db):
+    now_t = time.time()
+    if not app.config.get("TESTING"):
+        if now_t - _housekeeping_last.get(DB_PATH, 0.0) < HOUSEKEEPING_TTL:
+            return
+        _housekeeping_last[DB_PATH] = now_t
+    finalize_due(db)
+    collect_overdue_loans(db)
+    maybe_check_stocks(db)
+    settle_black_friday(db)
+    settle_due_lottery(db)
 
 
 @app.before_request
@@ -3751,6 +3823,7 @@ def inject_globals():
             "SCHOOL_TZ": os.environ.get("TZ", "America/New_York"),
             "announcement": get_setting(get_db(), "announcement"),
             "lottery_banner": get_setting(get_db(), "lottery_banner"),
+            "big_win_banner": active_big_win_banner(get_db()),
             "winter_theme_on": winter_theme_enabled(get_db()),
             "casino_on": casino_enabled(get_db()),
             "celebrate": session.pop("celebrate", None),
@@ -3759,7 +3832,10 @@ def inject_globals():
             "DISPUTE_HOURS": DISPUTE_HOURS, "CREATION_FEE": CREATION_FEE, "ENTRY_FEE": ENTRY_FEE,
             "CREATOR_MIN_BET": CREATOR_MIN_BET, "LATE_FEE_RATE": LATE_FEE_RATE,
             "LATE_SNIPE_RATE": LATE_SNIPE_RATE, "LOAN_LATE_FEE": LOAN_LATE_FEE,
-            "LINE_STEP_PRESETS": LINE_STEP_PRESETS, "DEFAULT_LINE_STEP": DEFAULT_LINE_STEP}
+            "LINE_STEP_PRESETS": LINE_STEP_PRESETS, "DEFAULT_LINE_STEP": DEFAULT_LINE_STEP,
+            "user_avatar_key": g.user["profile_avatar"] if g.user and "profile_avatar" in g.user.keys() else "",
+            "user_title_label": title_label(g.user["profile_title"]) if g.user and "profile_title" in g.user.keys() else "",
+            "user_name_color": name_color_class(g.user["profile_name_color"]) if g.user and "profile_name_color" in g.user.keys() else ""}
 
 
 @app.template_filter("ts")
@@ -4311,6 +4387,412 @@ def send_email_code(db, user_id, username, email):
     return True
 
 
+# ---------------------------------------------------------------- profile titles, avatars, name colors & achievements
+# Lightweight cosmetic unlocks evaluated only on the Profile page and on save (never on / or /leaderboard).
+# Leaderboard reads the saved `profile_title`, `profile_avatar`, and `profile_name_color` directly from `users`
+# with zero extra queries.
+# 16 Titles (4x4, zero defaults), 16 Vector Profile Pictures (4x4, only Initial is default),
+# and 8 Name Colors (4x2, Default + 7 unlockables up to Invisible) — ZERO overlapping criteria!
+
+PROFILE_TITLES = [
+    # (key, label, color, requirement, achievement_key)
+    ("degenerate",    "Degenerate",      "crimson", "Play 100+ casino games and lose Ⓜ1,000+ net in the casino", "degenerate"),
+    ("quant",         "Quant",           "indigo",  "Lose money on 5+ resolved markets (still calls it alpha)", "quant"),
+    ("lotto_win",     "Lucky Ticket",    "emerald", "Win 3+ weekly lottery prizes", "lotto_win"),
+    ("lotto_jackpot", "Jackpot Winner",  "gold",    "Win the weekly lottery jackpot", "lotto_jackpot"),
+    ("casino_1k",     "High Roller",     "crimson", "Win Ⓜ1,500+ on a single casino game", "casino_1k"),
+    ("casino_25x",    "House Breaker",   "violet",  "Hit a 25×+ multiplier in the casino", "casino_25x"),
+    ("underdog",      "Longshot Oracle", "cyan",    "Win a market bought at under 10% odds", "underdog"),
+    ("proposer_2",    "Market Maker",    "teal",    "Have 2+ proposed markets approved", "proposer_2"),
+    ("trades_50",     "Day Trader",      "blue",    "Place 50+ market trades", "trades_50"),
+    ("banker",        "Campus Banker",   "emerald", "Have 3+ loans repaid to you as lender", "banker"),
+    ("donor",         "Lottery Sponsor", "rose",    "Lose Ⓜ2,500+ net in the casino", "donor"),
+    ("broke",         "Down Bad",        "slate",   "Drop below Ⓜ25 balance at any point", "broke"),
+    ("debtor",        "Overleveraged",   "amber",   "Borrow Ⓜ3,000+ total in loans", "debtor"),
+    ("paper_hands",   "Paper Hands",     "orange",  "Sell or cash out early 15+ times", "paper_hands"),
+    ("contrarian",    "Contrarian",      "purple",  "Place 15+ Against bets in multiple-choice markets", "contrarian"),
+    ("streak_hunter", "Streak Hunter",   "gold",    "Hit a 6+ streak in Hi-Lo or 7+ safe tiles in Mines", "streak_hunter"),
+]
+
+PROFILE_AVATARS = [
+    # (key, label, requirement, achievement_key_or_None) — rendered via vector SVG macro `avatar_icon`
+    ("",               "Initial",     "Default", None),
+    ("av_owl",         "MAMS Goat",   "Place 10+ market trades", "trades_10"),
+    ("av_bull",        "Wall St Bull","Win 5+ resolved markets", "wins_5"),
+    ("av_bolt",        "Lightning",   "Have 5+ limit orders fill", "limit_5"),
+    ("av_2k",          "Stack",       "Reach Ⓜ2,500 net worth", "nw_2k"),
+    ("av_5k",          "Flame",       "Reach Ⓜ5,000 net worth", "nw_5k"),
+    ("av_10k",         "Whale",       "Reach Ⓜ10,000 net worth", "nw_10k"),
+    ("av_25k",         "Supreme STEM Overlord", "Reach Ⓜ25,000 net worth", "nw_25k"),
+    ("av_50k",         "Predictor",   "Reach Ⓜ50,000 net worth", "nw_50k"),
+    ("av_100k",        "D-Term Ready","Reach Ⓜ100,000 net worth", "nw_100k"),
+    ("av_250k",        "One in a Krillion", "Reach Ⓜ250,000 net worth", "nw_250k"),
+    ("av_lotto_tix",   "Ticket Roll", "Buy 25+ lottery tickets total", "lotto_tix_25"),
+    ("av_casino_play", "Sleep Deprived", "Play 75+ casino games", "casino_75"),
+    ("av_proposer_5",  "Parthenon",   "Have 5+ proposed markets approved", "proposer_5"),
+    ("av_comment",     "Clauder",     "Post 25+ market comments", "comments_25"),
+    ("av_lender",      "Bank Vault",  "Lend Ⓜ2,500+ in repaid loans", "lent_2500"),
+]
+
+PROFILE_NAME_COLORS = [
+    # (key, label, css_class, requirement, achievement_key_or_None)
+    ("",             "Default",      "",             "Default", None),
+    ("nc_sky",       "Ice Blue",     "nc-sky",       "Trade in 5+ different markets", "mkts_5"),
+    ("nc_emerald",   "Emerald",      "nc-emerald",   "Win Ⓜ2,500+ total in market payouts", "payouts_2500"),
+    ("nc_crimson",   "Crimson",      "nc-crimson",   "Wager Ⓜ5,000+ total in the casino", "wager_5k"),
+    ("nc_violet",    "Royal Violet", "nc-violet",    "Place 10+ bets in Moving-Line markets", "ml_10"),
+    ("nc_gold",      "Solid Gold",   "nc-gold",      "Hold a 750+ credit score", "credit_750"),
+    ("nc_rainbow",   "Prismatic",    "nc-rainbow",   "Unlock 10+ achievements total", "ach_10"),
+    ("nc_invisible", "Invisible",    "nc-invisible", "Reach Ⓜ500,000 net worth or unlock 18+ achievements", "invisible_tier"),
+]
+
+_SECRET_TITLES = [
+    ("secret_slots_777", "Jackpot Sevens", "crimson", "Secret: Hit 7️⃣ 7️⃣ 7️⃣ on Slots", "secret_slots_777"),
+    ("secret_mines_10",  "Minesweeper",    "teal",    "Secret: Clear 10+ safe tiles in one Mines board", "secret_mines_10"),
+]
+_SECRET_AVATARS = [
+    ("secret_plinko_edge", "Edge Walker",   "Secret: Hit an outer edge (30×) on High-risk Plinko", "secret_plinko_edge"),
+    ("secret_tower_top",   "Tower Climber", "Secret: Reach row 8 (the top) in Tower", "secret_tower_top"),
+]
+
+_TITLE_BY_KEY = {k: (lbl, col, req, ach) for k, lbl, col, req, ach in (PROFILE_TITLES + _SECRET_TITLES)}
+_AVATAR_BY_KEY = {k: (lbl, req, ach) for k, lbl, req, ach in (PROFILE_AVATARS + _SECRET_AVATARS)}
+_NAME_COLOR_BY_KEY = {k: (lbl, cls, req, ach) for k, lbl, cls, req, ach in PROFILE_NAME_COLORS}
+
+
+def title_info(key):
+    """Returns (label, color, requirement) for a saved title key, or ('', '', '') when unset."""
+    item = _TITLE_BY_KEY.get(key or "")
+    return (item[0], item[1], item[2]) if item else ("", "", "")
+
+
+def title_label(key):
+    return title_info(key)[0]
+
+
+def name_color_class(key):
+    item = _NAME_COLOR_BY_KEY.get(key or "")
+    return item[1] if item else ""
+
+
+def unlocked_achievements(db, user_id):
+    """Compute the set of achievement keys unlocked by `user_id` using fast indexed queries."""
+    got = set()
+    worth = net_worths(db).get(user_id, 0.0)
+    u_bal = float(db.execute("SELECT balance FROM users WHERE id = ?", (user_id,)).fetchone()["balance"])
+    act_row = db.execute(
+        "SELECT COALESCE(MAX(balance_after), 0) AS hi, MIN(balance_after) AS lo, "
+        "COALESCE(SUM(CASE WHEN kind = 'payout' THEN amount ELSE 0 END), 0) AS total_payouts "
+        "FROM activity WHERE user_id = ?",
+        (user_id,),
+    ).fetchone()
+    peak = max(worth, u_bal, float(act_row["hi"] or 0.0))
+    for thresh, key in ((2500, "nw_2k"), (5000, "nw_5k"), (10000, "nw_10k"),
+                        (25000, "nw_25k"), (50000, "nw_50k"), (100000, "nw_100k"), (250000, "nw_250k")):
+        if peak >= thresh - EPS:
+            got.add(key)
+    if u_bal < 25.0 - EPS or (act_row["lo"] is not None and float(act_row["lo"]) < 25.0 - EPS):
+        got.add("broke")
+    if float(act_row["total_payouts"] or 0.0) >= 2500.0 - EPS:
+        got.add("payouts_2500")
+
+    lotto = db.execute(
+        "SELECT COUNT(*) AS n_tix, "
+        "COALESCE(SUM(CASE WHEN payout > 0 THEN 1 ELSE 0 END), 0) AS n_wins, "
+        "COALESCE(MAX(CASE WHEN tier = 'jackpot' THEN 1 ELSE 0 END), 0) AS hit_j "
+        "FROM lottery_tickets WHERE user_id = ?", (user_id,)
+    ).fetchone()
+    if lotto["n_tix"] >= 25:
+        got.add("lotto_tix_25")
+    if lotto["n_wins"] >= 3:
+        got.add("lotto_win")
+    if lotto["hit_j"]:
+        got.add("lotto_jackpot")
+
+    cas = db.execute(
+        "SELECT COUNT(*) AS n_games, COALESCE(SUM(bet), 0) AS total_wager, "
+        "COALESCE(SUM(bet - payout), 0) AS net_loss, "
+        "COALESCE(MAX(payout), 0) AS max_pay, "
+        "COALESCE(MAX(CASE WHEN bet > 0 THEN payout / bet ELSE 0 END), 0) AS max_mult "
+        "FROM casino_games WHERE user_id = ? AND status = 'done'", (user_id,)
+    ).fetchone()
+    if cas["n_games"] >= 75:
+        got.add("casino_75")
+    if cas["total_wager"] >= 5000.0 - EPS:
+        got.add("wager_5k")
+    if cas["max_pay"] >= 1500.0 - EPS:
+        got.add("casino_1k")
+    if cas["max_mult"] >= 25.0 - 1e-6:
+        got.add("casino_25x")
+    if cas["net_loss"] >= 2500.0 - EPS:
+        got.add("donor")
+    if cas["n_games"] >= 100 and cas["net_loss"] >= 1000.0 - EPS:
+        got.add("degenerate")
+
+    for cg in db.execute(
+        "SELECT game, bet, payout, state FROM casino_games WHERE user_id = ? AND status = 'done' AND result = 'win'",
+        (user_id,),
+    ).fetchall():
+        try:
+            st = json.loads(cg["state"])
+            if cg["game"] == "hilo" and st.get("streak", 0) >= 6:
+                got.add("streak_hunter")
+            elif cg["game"] == "mines":
+                n_rev = len(st.get("revealed", []))
+                if n_rev >= 7:
+                    got.add("streak_hunter")
+                if n_rev >= 10:
+                    got.add("secret_mines_10")
+            elif cg["game"] == "slots" and cg["bet"] > 0 and cg["payout"] >= cg["bet"] * 250 - EPS:
+                got.add("secret_slots_777")
+            elif cg["game"] == "plinko" and cg["bet"] > 0 and cg["payout"] >= cg["bet"] * 30 - EPS:
+                got.add("secret_plinko_edge")
+            elif cg["game"] == "tower" and st.get("row", 0) >= casino.TOWER_ROWS:
+                got.add("secret_tower_top")
+        except ValueError:
+            pass
+
+    # Underdog win: won a resolved market where average buy price (cost / shares) was strictly under 10%
+    underdog = db.execute(
+        "SELECT 1 FROM positions p JOIN outcomes o ON o.id = p.outcome_id JOIN markets m ON m.id = o.market_id "
+        "WHERE p.user_id = ? AND m.status = 'resolved' AND p.shares > 1e-6 AND (p.cost / p.shares) < 0.10 "
+        "AND ((COALESCE(p.side, 'for') = 'for' AND p.outcome_id = m.resolved_outcome_id) "
+        "  OR (p.side = 'against' AND p.outcome_id != m.resolved_outcome_id)) LIMIT 1",
+        (user_id,),
+    ).fetchone()
+    if underdog:
+        got.add("underdog")
+
+    # Market wins & losses
+    won_mkts = db.execute(
+        "SELECT COUNT(DISTINCT market_id) FROM activity WHERE user_id = ? AND kind = 'payout' AND market_id IS NOT NULL",
+        (user_id,),
+    ).fetchone()[0]
+    if won_mkts >= 5:
+        got.add("wins_5")
+    lost_mkts = db.execute(
+        "SELECT COUNT(DISTINCT market_id) FROM activity WHERE user_id = ? AND kind = 'loss'", (user_id,)
+    ).fetchone()[0]
+    if lost_mkts >= 5:
+        got.add("quant")
+
+    props = db.execute(
+        "SELECT COUNT(*) FROM proposals WHERE user_id = ? AND status = 'approved'", (user_id,)
+    ).fetchone()[0]
+    if props >= 2:
+        got.add("proposer_2")
+    if props >= 5:
+        got.add("proposer_5")
+
+    tr = db.execute(
+        "SELECT COUNT(*) AS n_all, COUNT(DISTINCT market_id) AS n_mkts, "
+        "COALESCE(SUM(CASE WHEN shares < 0 THEN 1 ELSE 0 END), 0) AS n_sell, "
+        "COALESCE(SUM(CASE WHEN side = 'against' AND shares > 0 THEN 1 ELSE 0 END), 0) AS n_against, "
+        "COALESCE(SUM(CASE WHEN via = 'limit' THEN 1 ELSE 0 END), 0) AS n_limit "
+        "FROM trades WHERE user_id = ?", (user_id,)
+    ).fetchone()
+    if tr["n_all"] >= 10:
+        got.add("trades_10")
+    if tr["n_all"] >= 50:
+        got.add("trades_50")
+    if tr["n_mkts"] >= 5:
+        got.add("mkts_5")
+    if tr["n_sell"] >= 15:
+        got.add("paper_hands")
+    if tr["n_against"] >= 15:
+        got.add("contrarian")
+    if tr["n_limit"] >= 5:
+        got.add("limit_5")
+
+    if db.execute("SELECT COUNT(*) FROM line_bets WHERE user_id = ?", (user_id,)).fetchone()[0] >= 10:
+        got.add("ml_10")
+
+    lender_row = db.execute(
+        "SELECT COUNT(*) AS n, COALESCE(SUM(principal), 0) AS total FROM loans WHERE lender_id = ? AND status = 'repaid'",
+        (user_id,),
+    ).fetchone()
+    if lender_row["n"] >= 3:
+        got.add("banker")
+    if lender_row["total"] >= 2500.0 - EPS:
+        got.add("lent_2500")
+
+    borrowed = db.execute(
+        "SELECT COALESCE(SUM(principal), 0) FROM loans WHERE borrower_id = ? AND status IN ('active', 'repaid')",
+        (user_id,),
+    ).fetchone()[0]
+    if borrowed >= 3000.0 - EPS:
+        got.add("debtor")
+
+    if db.execute("SELECT COUNT(*) FROM comments WHERE user_id = ?", (user_id,)).fetchone()[0] >= 25:
+        got.add("comments_25")
+
+    cred = db.execute("SELECT score FROM user_credit WHERE user_id = ?", (user_id,)).fetchone()
+    if cred and cred["score"] is not None and cred["score"] >= 750:
+        got.add("credit_750")
+
+    # Meta achievements (evaluated after all base achievements)
+    base_count = len(got)
+    if base_count >= 10:
+        got.add("ach_10")
+    if peak >= 500000.0 - EPS or base_count >= 18:
+        got.add("invisible_tier")
+
+    return got
+
+
+def profile_customization_context(db, u):
+    got = unlocked_achievements(db, u["id"])
+    cur_title = u["profile_title"] if "profile_title" in u.keys() else ""
+    cur_avatar = u["profile_avatar"] if "profile_avatar" in u.keys() else ""
+    cur_nc = u["profile_name_color"] if "profile_name_color" in u.keys() else ""
+    titles = [{"key": k, "label": lbl, "color": col, "req": req, "unlocked": ach in got,
+               "selected": k == cur_title, "secret": False} for k, lbl, col, req, ach in PROFILE_TITLES]
+    for k, lbl, col, req, ach in _SECRET_TITLES:
+        if ach in got:
+            titles.append({"key": k, "label": lbl, "color": col, "req": req, "unlocked": True,
+                           "selected": k == cur_title, "secret": True})
+    avatars = [{"key": k, "label": lbl, "req": req, "unlocked": (ach is None or ach in got),
+                "selected": k == cur_avatar, "secret": False} for k, lbl, req, ach in PROFILE_AVATARS]
+    for k, lbl, req, ach in _SECRET_AVATARS:
+        if ach in got:
+            avatars.append({"key": k, "label": lbl, "req": req, "unlocked": True,
+                            "selected": k == cur_avatar, "secret": True})
+    name_colors = [{"key": k, "label": lbl, "cls": cls, "req": req, "unlocked": (ach is None or ach in got),
+                    "selected": k == cur_nc} for k, lbl, cls, req, ach in PROFILE_NAME_COLORS]
+    t_lbl, t_col, _ = title_info(cur_title)
+    return {"titles": titles, "avatars": avatars, "name_colors": name_colors, "unlocked_count": len(got),
+            "cur_title": cur_title, "cur_title_label": t_lbl, "cur_title_color": t_col,
+            "cur_avatar": cur_avatar, "cur_name_color": cur_nc}
+
+
+@app.post("/account/customize")
+@login_required
+def customize_profile():
+    db = get_db()
+    u = g.user
+    if request.form.get("clear_title"):
+        db.execute("UPDATE users SET profile_title = '' WHERE id = ?", (u["id"],))
+        flash("Title cleared.", "success")
+        return redirect(url_for("account_email") + "#appearance")
+    t_key = request.form.get("profile_title", "").strip()
+    a_key = request.form.get("profile_avatar", "").strip()
+    nc_key = request.form.get("profile_name_color", "").strip()
+    if (t_key and t_key not in _TITLE_BY_KEY) or a_key not in _AVATAR_BY_KEY or nc_key not in _NAME_COLOR_BY_KEY:
+        flash("Unknown title, profile picture, or name color.", "error")
+        return redirect(url_for("account_email") + "#appearance")
+    got = unlocked_achievements(db, u["id"])
+    t_ach = _TITLE_BY_KEY[t_key][3] if t_key else None
+    a_ach = _AVATAR_BY_KEY[a_key][2]
+    nc_ach = _NAME_COLOR_BY_KEY[nc_key][3]
+    if ((t_ach is not None and t_ach not in got) or
+            (a_ach is not None and a_ach not in got) or
+            (nc_ach is not None and nc_ach not in got)):
+        flash("You haven't unlocked one of those customizations yet.", "error")
+        return redirect(url_for("account_email") + "#appearance")
+    db.execute("UPDATE users SET profile_title = ?, profile_avatar = ?, profile_name_color = ? WHERE id = ?",
+               (t_key, a_key, nc_key, u["id"]))
+    flash("Profile appearance updated!", "success")
+    return redirect(url_for("account_email") + "#appearance")
+
+
+def user_worth_history(db, user_id, current_worth, points=100):
+    """Build a downsampled net-worth/balance series [{"t": ..., "p": [val]}] for a player's chart."""
+    rows = db.execute(
+        "SELECT created_at, balance_after FROM activity WHERE user_id = ? ORDER BY id",
+        (user_id,),
+    ).fetchall()
+    series = [(r["created_at"], round(float(r["balance_after"]), 2)) for r in rows]
+    if not series:
+        u = db.execute("SELECT created_at, balance FROM users WHERE id = ?", (user_id,)).fetchone()
+        if u:
+            series.append((u["created_at"], round(float(u["balance"]), 2)))
+    if len(series) > points:
+        series = [series[round(i * (len(series) - 1) / (points - 1))] for i in range(points)]
+    now = now_str()
+    cw = round(float(current_worth), 2)
+    if not series or series[-1][1] != cw or series[-1][0] != now:
+        series.append((now, cw))
+    return [{"t": t, "p": [v]} for t, v in series]
+
+
+@app.route("/u/<username>")
+def public_profile(username):
+    db = get_db()
+    u = db.execute(
+        "SELECT u.id, u.username, u.balance, u.created_at, u.is_admin, u.held, u.email_verified, "
+        "u.profile_title, u.profile_avatar, u.profile_name_color, c.score AS credit, c.tier AS credit_tier "
+        "FROM users u LEFT JOIN user_credit c ON c.user_id = u.id WHERE u.username = ? COLLATE NOCASE",
+        (username,),
+    ).fetchone()
+    if u is None or (u["held"] and not (g.user and (g.user["is_admin"] or g.user["id"] == u["id"]))):
+        abort(404)
+    uid = u["id"]
+    worths = net_worths(db)
+    my_worth = worths.get(uid, u["balance"])
+    books = open_book_values(db).get(uid, {})
+    invested = sum(books.values())
+
+    # Leaderboard rank among listed players
+    all_listed = db.execute("SELECT id FROM users WHERE held = 0 AND email_verified = 1").fetchall()
+    ranked = sorted((worths.get(r["id"], 0.0), r["id"]) for r in all_listed)
+    ranked.reverse()
+    rank = next((i + 1 for i, (_, rid) in enumerate(ranked) if rid == uid), None)
+
+    history = user_worth_history(db, uid, my_worth)
+    got = unlocked_achievements(db, uid)
+    t_lbl, t_col, t_req = title_info(u["profile_title"])
+    nc_cls = name_color_class(u["profile_name_color"])
+
+    trade_stats = db.execute(
+        "SELECT COUNT(*) AS n_trades, COUNT(DISTINCT market_id) AS n_mkts, COALESCE(SUM(ABS(amount)), 0) AS vol "
+        "FROM trades WHERE user_id = ?", (uid,)
+    ).fetchone()
+    won_mkts = db.execute(
+        "SELECT COUNT(DISTINCT market_id) FROM activity WHERE user_id = ? AND kind = 'payout' AND market_id IS NOT NULL",
+        (uid,),
+    ).fetchone()[0]
+    casino_stats = db.execute(
+        "SELECT COUNT(*) AS n, COALESCE(SUM(bet), 0) AS wagered, COALESCE(SUM(payout), 0) AS paid, "
+        "COALESCE(MAX(payout), 0) AS best_win FROM casino_games WHERE user_id = ? AND status = 'done'", (uid,)
+    ).fetchone()
+    lotto_stats = db.execute(
+        "SELECT COUNT(*) AS n, COALESCE(SUM(payout), 0) AS paid FROM lottery_tickets WHERE user_id = ?", (uid,)
+    ).fetchone()
+
+    # Public open positions (LMSR + Moving-Line)
+    open_pos = []
+    for p in db.execute(
+        "SELECT p.shares, p.cost, p.side, o.label, o.market_id, m.question FROM positions p "
+        "JOIN outcomes o ON o.id = p.outcome_id JOIN markets m ON m.id = o.market_id "
+        "WHERE p.user_id = ? AND m.status = 'open' AND p.shares >= 0.005 ORDER BY p.cost DESC LIMIT 12", (uid,)
+    ).fetchall():
+        open_pos.append({
+            "market_id": p["market_id"], "question": p["question"],
+            "pick": side_label(p["label"], p["side"] or "for"),
+            "detail": f"{p['shares']:,.1f} sh", "cost": p["cost"],
+        })
+    for lb in db.execute(
+        "SELECT lb.side, lb.stake, lb.locked_line, lb.market_id, m.question, m.ou_unit FROM line_bets lb "
+        "JOIN markets m ON m.id = lb.market_id "
+        "WHERE lb.user_id = ? AND lb.status = 'open' AND m.status = 'open' ORDER BY lb.stake DESC LIMIT 12", (uid,)
+    ).fetchall():
+        open_pos.append({
+            "market_id": lb["market_id"], "question": lb["question"],
+            "pick": f"{'Over' if lb['side'] == 'over' else 'Under'} {line_text(lb['locked_line'], lb['ou_unit'])}",
+            "detail": "50/50", "cost": lb["stake"],
+        })
+
+    return render_template(
+        "user_profile.html", target=u, worth=my_worth, invested=invested, rank=rank,
+        total_players=len(ranked), history=history, unlocked_count=len(got),
+        title_label=t_lbl, title_color=t_col, title_req=t_req,
+        avatar_key=u["profile_avatar"] or "", name_color=nc_cls,
+        trade_stats=trade_stats, won_mkts=won_mkts, casino_stats=casino_stats,
+        lotto_stats=lotto_stats, open_pos=open_pos,
+        is_me=bool(g.user and g.user["id"] == uid),
+    )
+
+
 @app.route("/profile", methods=["GET", "POST"])
 @app.route("/account/email", methods=["GET", "POST"])
 @login_required
@@ -4381,8 +4863,9 @@ def account_email():
                 return redirect(url_for("index"))
             return redirect(url_for("account_email"))
     pending = challenge["email"] if challenge and challenge["email"] and challenge["expires_at"] >= time.time() else None
+    custom = profile_customization_context(db, u) if u["email_verified"] else None
     return render_template("account_email.html", pending=pending,
-                           current=u["email"] if u["email_verified"] else None)
+                           current=u["email"] if u["email_verified"] else None, custom=custom)
 
 
 @app.post("/account/username")
@@ -4524,13 +5007,19 @@ def index():
     cat = cat if cat in CATEGORIES else ""
     markets = bundle_many(db, db.execute("SELECT * FROM markets ORDER BY closes_at").fetchall())
 
+    starred_ids = set()
+    if g.user:
+        starred_ids = {r["market_id"] for r in db.execute(
+            "SELECT market_id FROM market_stars WHERE user_id = ?", (g.user["id"],))}
+
     def sort_key(b):
         rank = STATE_ORDER.index(b["state"])
+        star = 0 if b["m"]["id"] in starred_ids else 1
         if b["state"] == "open":
-            return (rank, -b["m"]["featured"], -b["volume"], b["m"]["closes_at"])
+            return (rank, star, -b["m"]["featured"], b["m"]["closes_at"], -b["volume"])
         if b["state"] in ("resolved", "cancelled"):  # newest first; ISO strings sort as dates
-            return (rank, 0, 0, "".join(chr(0x10FFFF - ord(ch)) for ch in (b["m"]["resolved_at"] or "")))
-        return (rank, 0, 0, b["m"]["closes_at"])
+            return (rank, star, 0, "".join(chr(0x10FFFF - ord(ch)) for ch in (b["m"]["resolved_at"] or "")), 0)
+        return (rank, star, 0, b["m"]["closes_at"], 0)
     markets.sort(key=sort_key)
     visible = {b["m"]["id"] for b in markets
                if matches_status(b["state"], status) and (not cat or b["m"]["category"] == cat)}
@@ -4554,7 +5043,30 @@ def index():
     spotlight = [b for b in live if b["m"]["featured"]][:5]
     return render_template("index.html", markets=markets, visible=visible, status=status, cat=cat,
                            tabs=STATUS_TABS, movers=movers[:8], spotlight=spotlight,
-                           default_view=(status == "open" and not cat))
+                           starred_ids=starred_ids, default_view=(status == "open" and not cat))
+
+
+@app.post("/market/<int:mid>/star")
+@login_required
+def toggle_star_market(mid):
+    db = get_db()
+    if db.execute("SELECT 1 FROM markets WHERE id = ?", (mid,)).fetchone() is None:
+        abort(404)
+    exists = db.execute("SELECT 1 FROM market_stars WHERE user_id = ? AND market_id = ?",
+                        (g.user["id"], mid)).fetchone()
+    if exists:
+        db.execute("DELETE FROM market_stars WHERE user_id = ? AND market_id = ?", (g.user["id"], mid))
+        starred = False
+    else:
+        db.execute("INSERT OR IGNORE INTO market_stars (user_id, market_id, created_at) VALUES (?, ?, ?)",
+                   (g.user["id"], mid, now_str()))
+        starred = True
+    if request.headers.get("X-Requested-With") == "fetch":
+        return jsonify(ok=True, starred=starred)
+    nxt = (request.form.get("next") or "").strip()
+    if nxt.startswith("/") and not nxt.startswith("//"):
+        return redirect(nxt)
+    return redirect(referrer_or(url_for("market", mid=mid)))
 
 
 def market_live_version(db, m):
@@ -4695,8 +5207,15 @@ def market(mid):
             "WHERE lb.market_id = ? ORDER BY CASE WHEN lb.status = 'open' THEN 0 ELSE 1 END, lb.id DESC",
             (mid,),
         ).fetchall()
+        side_totals = {}
         for lb in lb_rows:
-            cashout = (quote_moving_line_cashout(m, lb, move_line=True)
+            if lb["status"] == "open":
+                k = (lb["user_id"], lb["side"])
+                side_totals[k] = side_totals.get(k, 0.0) + float(lb["stake"])
+        ml_net_cash = market_line_net_cash(db, mid)
+        for lb in lb_rows:
+            other = max(0.0, side_totals.get((lb["user_id"], lb["side"]), 0.0) - float(lb["stake"])) if lb["status"] == "open" else 0.0
+            cashout = (quote_moving_line_cashout(m, lb, move_line=True, own_other_stake=other, net_cash_in=ml_net_cash)
                        if lb["status"] == "open" and b["state"] == "open" else None)
             if cashout is not None:
                 cashout["new_line_text"] = line_text(cashout["new_line"], m["ou_unit"])
@@ -4727,10 +5246,12 @@ def market(mid):
         # No ticket count here: how many of the 336 tickets are sold is exactly the chance of a jackpot, which
         # would give away this market's answer.
         lottery_info = {"draw": ld, "code": format_lottery_code(ld["winning_code"]) if ld["winning_code"] else ""}
+    is_starred = bool(g.user and db.execute(
+        "SELECT 1 FROM market_stars WHERE user_id = ? AND market_id = ?", (g.user["id"], mid)).fetchone())
     resp = make_response(render_template("market.html", b=b, history=history, trades=trades, comments=comments,
                            trend=trend, pick=pick if pick in {o["id"] for o in b["outcomes"]} else None,
                            my_positions=my_positions, my_limit_orders=my_limit_orders, block_reason=block_reason,
-                           my_line_bets=my_line_bets, all_line_bets=all_line_bets,
+                           my_line_bets=my_line_bets, all_line_bets=all_line_bets, is_starred=is_starred,
                            holders=holders, holder_count=len({x["user_id"] for h in holders for x in h["people"]}),
                            creator=creator, my_entry_fee=my_entry_fee, lottery_info=lottery_info,
                            late_t=late_multiplier(m) if b["state"] == "open" else 0.0,
@@ -5160,15 +5681,23 @@ def portfolio():
                                  if lo["target_line"] is not None else None),
         })
     active_line_bets, settled_line_bets = [], []
-    for lb in db.execute(
+    lb_all = db.execute(
         "SELECT lb.*, m.question FROM line_bets lb JOIN markets m ON m.id = lb.market_id "
         "WHERE lb.user_id = ? ORDER BY lb.id DESC", (uid,)
-    ).fetchall():
+    ).fetchall()
+    port_side_totals = {}
+    for lb in lb_all:
+        if lb["status"] == "open":
+            k = (lb["market_id"], lb["side"])
+            port_side_totals[k] = port_side_totals.get(k, 0.0) + float(lb["stake"])
+    for lb in lb_all:
         if lb["market_id"] not in bundles:
             m_row = db.execute("SELECT * FROM markets WHERE id = ?", (lb["market_id"],)).fetchone()
             bundles[lb["market_id"]] = bundle(db, m_row)
         b = bundles[lb["market_id"]]
-        cashout = (quote_moving_line_cashout(b["m"], lb, move_line=True)
+        other = max(0.0, port_side_totals.get((lb["market_id"], lb["side"]), 0.0) - float(lb["stake"])) if lb["status"] == "open" else 0.0
+        cashout = (quote_moving_line_cashout(b["m"], lb, move_line=True, own_other_stake=other,
+                                             net_cash_in=market_line_net_cash(db, lb["market_id"]))
                    if lb["status"] == "open" and b["state"] == "open" else None)
         item = {
             **dict(lb), "b": b,
@@ -5300,11 +5829,17 @@ def leaderboard():
     worth = net_worths(db)
     counts = {r["user_id"]: r["n"] for r in db.execute("SELECT user_id, COUNT(*) AS n FROM trades GROUP BY user_id")}
     # accounts that never confirmed an email and never traded (abandoned sign-ups) aren't listed
-    users = db.execute("SELECT u.id, u.username, u.balance, u.email_verified, c.score AS credit, c.tier AS credit_tier "
+    users = db.execute("SELECT u.id, u.username, u.balance, u.email_verified, u.profile_title, u.profile_avatar, "
+                       "u.profile_name_color, c.score AS credit, c.tier AS credit_tier "
                        "FROM users u LEFT JOIN user_credit c ON c.user_id = u.id WHERE u.held = 0").fetchall()
     defaulters = {l["borrower_id"] for l in db.execute("SELECT * FROM loans WHERE status = 'active'")
                   if in_default(db, l)}
     board_by_name = {u["username"].casefold(): {"username": u["username"], "worth": worth[u["id"]],
+                                                "title": title_info(u["profile_title"])[0],
+                                                "title_color": title_info(u["profile_title"])[1],
+                                                "title_req": title_info(u["profile_title"])[2],
+                                                "avatar_key": u["profile_avatar"] or "",
+                                                "name_color": name_color_class(u["profile_name_color"]),
                                                 "credit": u["credit"], "credit_tier": u["credit_tier"],
                                                 "defaulted": u["id"] in defaulters,
                                                 "balance": u["balance"], "trades": counts.get(u["id"], 0),
@@ -5769,19 +6304,39 @@ def lottery_sell_bulk():
 # back in together, so a game can never be half-paid. A blackjack hand spans several requests; between them it's an
 # 'open' row in casino_games and its bet counts in net worth.
 
-def _casino_check_bet(db, user_id, bet, extra=False):
-    """Validate a casino bet against the player's balance (inside the caller's transaction); borrowed money counts.
+def unborrowed_cash(db, user_id):
+    """(available_own_cash, active_loans_owed) for `user_id`."""
+    cash = db.execute("SELECT balance FROM users WHERE id = ?", (user_id,)).fetchone()["balance"]
+    owed = db.execute(
+        "SELECT COALESCE(SUM(owed), 0) FROM loans WHERE borrower_id = ? AND status = 'active'",
+        (user_id,),
+    ).fetchone()[0]
+    return max(0.0, cents(cash - owed)), cents(owed)
+
+
+def _casino_check_bet(db, user_id, bet, extra=False, allow_loans=True):
+    """Validate a casino bet against the player's balance (inside the caller's transaction).
+    When `allow_loans=False` (used by slots), borrowed money from active loans cannot be wagered.
     Returns the bet in cents. `extra` is for doubling down."""
     if not isinstance(bet, (int, float)) or not math.isfinite(bet):
         raise TradeError("Enter an amount to bet.")
     bet = cents(bet)
-    if bet < 0.01:  # no size limit: anything up to the player's balance
+    if bet < 0.01:  # no size limit: anything up to the player's eligible cash
         raise TradeError("Enter an amount to bet.")
     if db.execute("SELECT 1 FROM trade_bans WHERE user_id = ?", (user_id,)).fetchone():
         raise TradeError("An admin has turned off betting for your account.")
     block = overdue_block(db, user_id)
     if block:
         raise TradeError(block)
+    if not allow_loans:
+        avail, owed = unborrowed_cash(db, user_id)
+        if avail + EPS < bet:
+            if owed > 0:
+                raise TradeError(
+                    f"Slots can only be played with your own cash, not borrowed money. "
+                    f"You have Ⓜ{avail:,.2f} available after Ⓜ{owed:,.2f} in active loans.")
+            raise TradeError(f"You need Ⓜ{bet:,.2f} but have Ⓜ{avail:,.2f}.")
+        return bet
     cash = db.execute("SELECT balance FROM users WHERE id = ?", (user_id,)).fetchone()["balance"]
     if cash + EPS < bet:
         raise TradeError(f"You need Ⓜ{bet:,.2f} but have Ⓜ{cash:,.2f}.")
@@ -5789,9 +6344,49 @@ def _casino_check_bet(db, user_id, bet, extra=False):
 
 
 def _casino_house_take(db, bet, payout):
-    """A lost game's loss (bet minus anything paid back) goes into the weekly lottery pot."""
-    if bet > payout:
-        add_to_lottery_pot(db, bet - payout, "casino")
+    """Track net house profit (`bet - payout`) for the current lottery draw and send only net positive
+    high-water-mark profit into the weekly lottery pot, so wins offset losses and churning cannot mint pot coins."""
+    delta = cents(bet - payout)
+    if abs(delta) < 0.01:
+        return
+    draw = ensure_open_lottery_draw(db)
+    prev_net = float(draw["casino_net"]) if "casino_net" in draw.keys() else 0.0
+    prev_sent = float(draw["casino_inflows"]) if "casino_inflows" in draw.keys() else 0.0
+    new_net = cents(prev_net + delta)
+    db.execute("UPDATE lottery_draws SET casino_net = ? WHERE id = ?", (new_net, draw["id"]))
+    if new_net > prev_sent + 0.005:
+        add_to_lottery_pot(db, cents(new_net - prev_sent), "casino")
+
+
+BIG_WIN_MIN_MULT = 10.0    # strictly greater than 10x triggers a 24h sitewide banner
+BIG_WIN_MIN_PAYOUT = 10.0  # prevents 1-cent micro-bets from overwriting real big wins
+BIG_WIN_HOURS = 24
+
+
+def record_big_win(db, user_id, game_label, mult, payout):
+    """If a casino win is strictly over 10x (and at least Ⓜ10), show a sitewide banner for 24 hours (or until replaced)."""
+    if mult <= BIG_WIN_MIN_MULT + 1e-9 or payout < BIG_WIN_MIN_PAYOUT - EPS:
+        return
+    u = db.execute("SELECT username FROM users WHERE id = ?", (user_id,)).fetchone()
+    if u is None:
+        return
+    mult_str = f"{mult:g}" if abs(mult - round(mult)) < 1e-6 else f"{mult:.2f}".rstrip("0").rstrip(".")
+    text = f"🏆 {u['username']} hit {mult_str}× on {game_label} and won Ⓜ{payout:,.2f}!"
+    expires_at = (datetime.now() + timedelta(hours=BIG_WIN_HOURS)).strftime("%Y-%m-%d %H:%M:%S")
+    set_setting(db, "big_win_banner", json.dumps({"text": text, "expires_at": expires_at}))
+
+
+def active_big_win_banner(db):
+    raw = get_setting(db, "big_win_banner")
+    if not raw:
+        return ""
+    try:
+        data = json.loads(raw)
+        if data.get("expires_at", "") > now_str():
+            return data.get("text", "")
+    except (ValueError, TypeError, AttributeError):
+        pass
+    return ""
 
 
 def _casino_pay(db, user_id, amount, detail):
@@ -5808,7 +6403,7 @@ def play_slots(db, user_id, bet):
     try:
         if not casino_enabled(db):
             raise TradeError("The casino is closed right now.")
-        bet = _casino_check_bet(db, user_id, bet)
+        bet = _casino_check_bet(db, user_id, bet, allow_loans=False)
         reels = casino.spin_reels()
         mult = casino.slot_multiplier(reels)
         payout = cents(bet * mult)
@@ -5816,6 +6411,7 @@ def play_slots(db, user_id, bet):
         _casino_pay(db, user_id, -bet, f"Slots: bet Ⓜ{bet:,.2f}")
         if payout:
             _casino_pay(db, user_id, payout, f"Slots: {shown} paid Ⓜ{payout:,.2f} ({mult}×)")
+            record_big_win(db, user_id, "Slots", mult, payout)
         _casino_house_take(db, bet, payout)
         now = now_str()
         cur = db.execute("INSERT INTO casino_games (user_id, game, bet, payout, status, result, state, created_at, "
@@ -5953,6 +6549,433 @@ def slots_view(row):
             "tone": "up" if row["payout"] > row["bet"] else ("" if row["payout"] else "down")}
 
 
+def play_plinko(db, user_id, bet, risk="medium"):
+    """Drop one Plinko ball (8 rows). Uses unborrowed cash and feeds net house profit to the lottery pot."""
+    risk = risk if risk in casino.PLINKO_TABLES else "medium"
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        if not casino_enabled(db):
+            raise TradeError("The casino is closed right now.")
+        bet = _casino_check_bet(db, user_id, bet, allow_loans=False)
+        path, bucket, mult = casino.drop_plinko(risk)
+        payout = cents(bet * mult)
+        _casino_pay(db, user_id, -bet, f"Plinko ({risk}): bet Ⓜ{bet:,.2f}")
+        if payout:
+            _casino_pay(db, user_id, payout, f"Plinko ({risk}): landed on {mult:g}×, paid Ⓜ{payout:,.2f}")
+            record_big_win(db, user_id, f"Plinko ({risk})", mult, payout)
+        _casino_house_take(db, bet, payout)
+        now = now_str()
+        result = "win" if payout >= bet else "lose"
+        cur = db.execute(
+            "INSERT INTO casino_games (user_id, game, bet, payout, status, result, state, created_at, finished_at) "
+            "VALUES (?, 'plinko', ?, ?, 'done', ?, ?, ?, ?)",
+            (user_id, bet, payout, result, json.dumps({"risk": risk, "path": path, "bucket": bucket, "mult": mult}), now, now),
+        )
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return db.execute("SELECT * FROM casino_games WHERE id = ?", (cur.lastrowid,)).fetchone()
+
+
+def plinko_view(row):
+    st = json.loads(row["state"])
+    mult = st["mult"]
+    if row["payout"] > row["bet"]:
+        msg, tone = f"Landed on {mult:g}× — won Ⓜ{row['payout']:,.2f}!", "up"
+    elif row["payout"] > 0:
+        msg, tone = f"Landed on {mult:g}× — returned Ⓜ{row['payout']:,.2f}.", "muted"
+    else:
+        msg, tone = f"Landed on 0× — lost Ⓜ{row['bet']:,.2f}.", "down"
+    return {
+        "id": row["id"], "risk": st["risk"], "path": st["path"], "bucket": st["bucket"],
+        "mult": mult, "bet": row["bet"], "payout": row["payout"], "message": msg, "tone": tone,
+    }
+
+
+def open_mines_game(db, user_id):
+    return db.execute("SELECT * FROM casino_games WHERE user_id = ? AND game = 'mines' AND status = 'open'",
+                      (user_id,)).fetchone()
+
+
+def start_mines(db, user_id, bet, mine_count=5):
+    """Start a new 5x5 Mines board. Unborrowed cash only; open game counts at its bet in net worth."""
+    if not isinstance(mine_count, int) or not (1 <= mine_count < casino.MINES_TILES):
+        raise TradeError("Pick between 1 and 24 mines.")
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        if not casino_enabled(db):
+            raise TradeError("The casino is closed right now.")
+        if open_mines_game(db, user_id):
+            raise TradeError("Finish or cash out your current Mines board first.")
+        bet = _casino_check_bet(db, user_id, bet, allow_loans=False)
+        state = casino.new_mines_board(mine_count)
+        _casino_pay(db, user_id, -bet, f"Mines ({mine_count} mines): bet Ⓜ{bet:,.2f}")
+        cur = db.execute(
+            "INSERT INTO casino_games (user_id, game, bet, status, state, created_at) VALUES (?, 'mines', ?, 'open', ?, ?)",
+            (user_id, bet, json.dumps(state), now_str()),
+        )
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return db.execute("SELECT * FROM casino_games WHERE id = ?", (cur.lastrowid,)).fetchone()
+
+
+def reveal_mines_tile(db, user_id, tile):
+    """Reveal tile `0..24` on the player's open Mines board."""
+    if not isinstance(tile, int) or not (0 <= tile < casino.MINES_TILES):
+        raise TradeError("Pick a valid tile.")
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        game = open_mines_game(db, user_id)
+        if game is None:
+            raise TradeError("Start a Mines game first.")
+        state = json.loads(game["state"])
+        if tile in state["revealed"]:
+            raise TradeError("That tile is already revealed.")
+        now = now_str()
+        if tile in state["mines"]:
+            state["hit"] = tile
+            _casino_house_take(db, game["bet"], 0.0)
+            db.execute(
+                "UPDATE casino_games SET status = 'done', result = 'lose', payout = 0, state = ?, finished_at = ? WHERE id = ?",
+                (json.dumps(state), now, game["id"]),
+            )
+        else:
+            state["revealed"].append(tile)
+            safe_total = casino.MINES_TILES - state["mine_count"]
+            if len(state["revealed"]) >= safe_total:
+                mult = casino.mines_multiplier(state["mine_count"], len(state["revealed"]))
+                payout = cents(game["bet"] * mult)
+                _casino_pay(db, user_id, payout, f"Mines: cleared all {safe_total} safe tiles ({mult:.2f}×), paid Ⓜ{payout:,.2f}")
+                record_big_win(db, user_id, "Mines", mult, payout)
+                _casino_house_take(db, game["bet"], payout)
+                db.execute(
+                    "UPDATE casino_games SET status = 'done', result = 'win', payout = ?, state = ?, finished_at = ? WHERE id = ?",
+                    (payout, json.dumps(state), now, game["id"]),
+                )
+            else:
+                db.execute("UPDATE casino_games SET state = ? WHERE id = ?", (json.dumps(state), game["id"]))
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return db.execute("SELECT * FROM casino_games WHERE id = ?", (game["id"],)).fetchone()
+
+
+def cashout_mines(db, user_id):
+    """Cash out the player's open Mines board after at least 1 safe tile."""
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        game = open_mines_game(db, user_id)
+        if game is None:
+            raise TradeError("No open Mines game to cash out.")
+        state = json.loads(game["state"])
+        n_rev = len(state["revealed"])
+        if n_rev < 1:
+            raise TradeError("Reveal at least one safe tile before cashing out.")
+        mult = casino.mines_multiplier(state["mine_count"], n_rev)
+        payout = cents(game["bet"] * mult)
+        _casino_pay(db, user_id, payout, f"Mines: cashed out after {n_rev} tile{'s' if n_rev != 1 else ''} ({mult:.2f}×), paid Ⓜ{payout:,.2f}")
+        record_big_win(db, user_id, "Mines", mult, payout)
+        _casino_house_take(db, game["bet"], payout)
+        db.execute(
+            "UPDATE casino_games SET status = 'done', result = 'win', payout = ?, state = ?, finished_at = ? WHERE id = ?",
+            (payout, json.dumps(state), now_str(), game["id"]),
+        )
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return db.execute("SELECT * FROM casino_games WHERE id = ?", (game["id"],)).fetchone()
+
+
+def mines_view(game):
+    """Template/JSON view of a Mines board. Never exposes mine positions while `status == 'open'`."""
+    if game is None:
+        return None
+    st = json.loads(game["state"])
+    done = game["status"] == "done"
+    rev = st["revealed"]
+    mc = st["mine_count"]
+    mult = casino.mines_multiplier(mc, len(rev))
+    next_mult = casino.mines_multiplier(mc, len(rev) + 1) if len(rev) + mc < casino.MINES_TILES else mult
+    cashout_val = cents(game["bet"] * mult) if rev else 0.0
+    if done:
+        if game["result"] == "win":
+            msg, tone = f"Cashed out Ⓜ{game['payout']:,.2f} ({mult:.2f}×)!", "up"
+        else:
+            msg, tone = f"Boom! Hit a mine — lost Ⓜ{game['bet']:,.2f}.", "down"
+    elif rev:
+        msg, tone = f"{len(rev)} safe · {mult:.2f}× (cash out Ⓜ{cashout_val:,.2f}) · next {next_mult:.2f}×", "up"
+    else:
+        msg, tone = f"{mc} mines hidden — click any tile (first safe tile pays {next_mult:.2f}×).", "muted"
+    return {
+        "id": game["id"], "bet": game["bet"], "mine_count": mc, "revealed": rev,
+        "mines": st["mines"] if done else [], "hit": st.get("hit") if done else None,
+        "done": done, "result": game["result"], "payout": game["payout"],
+        "mult": mult, "next_mult": next_mult, "cashout_value": cashout_val,
+        "can_cashout": (not done) and len(rev) >= 1,
+        "message": msg, "tone": tone,
+    }
+
+
+def open_hilo_game(db, user_id):
+    return db.execute("SELECT * FROM casino_games WHERE user_id = ? AND game = 'hilo' AND status = 'open'",
+                      (user_id,)).fetchone()
+
+
+def start_hilo(db, user_id, bet):
+    """Start a new Hi-Lo card streak. Unborrowed cash only; open game counts at its bet in net worth."""
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        if not casino_enabled(db):
+            raise TradeError("The casino is closed right now.")
+        if open_hilo_game(db, user_id):
+            raise TradeError("Finish or cash out your current Hi-Lo streak first.")
+        bet = _casino_check_bet(db, user_id, bet, allow_loans=False)
+        card = casino.draw_hilo_card()
+        state = {"cards": [card], "mult": 1.0, "streak": 0}
+        _casino_pay(db, user_id, -bet, f"Hi-Lo: bet Ⓜ{bet:,.2f}")
+        cur = db.execute(
+            "INSERT INTO casino_games (user_id, game, bet, status, state, created_at) VALUES (?, 'hilo', ?, 'open', ?, ?)",
+            (user_id, bet, json.dumps(state), now_str()),
+        )
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return db.execute("SELECT * FROM casino_games WHERE id = ?", (cur.lastrowid,)).fetchone()
+
+
+def guess_hilo(db, user_id, choice):
+    """Make one Hi-Lo guess ('high', 'low', or 'same') on the player's open streak."""
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        game = open_hilo_game(db, user_id)
+        if game is None:
+            raise TradeError("Start a Hi-Lo game first.")
+        state = json.loads(game["state"])
+        cur_card = state["cards"][-1]
+        opts = casino.hilo_options(cur_card)
+        if choice not in opts:
+            raise TradeError("Invalid choice for this card.")
+        next_card = casino.draw_hilo_card()
+        state["cards"].append(next_card)
+        state["last_choice"] = choice
+        now = now_str()
+        if casino.hilo_wins(cur_card, next_card, choice):
+            step_mult = opts[choice][1]
+            new_mult = min(casino.HILO_MAX_MULT, int(state["mult"] * step_mult * 100.0 + 1e-9) / 100.0)
+            state["mult"] = new_mult
+            state["streak"] += 1
+            if new_mult >= casino.HILO_MAX_MULT:
+                payout = cents(game["bet"] * new_mult)
+                _casino_pay(db, user_id, payout, f"Hi-Lo: maxed out at {new_mult:g}×, paid Ⓜ{payout:,.2f}")
+                record_big_win(db, user_id, "Hi-Lo", new_mult, payout)
+                _casino_house_take(db, game["bet"], payout)
+                db.execute(
+                    "UPDATE casino_games SET status = 'done', result = 'win', payout = ?, state = ?, finished_at = ? WHERE id = ?",
+                    (payout, json.dumps(state), now, game["id"]),
+                )
+            else:
+                db.execute("UPDATE casino_games SET state = ? WHERE id = ?", (json.dumps(state), game["id"]))
+        else:
+            _casino_house_take(db, game["bet"], 0.0)
+            db.execute(
+                "UPDATE casino_games SET status = 'done', result = 'lose', payout = 0, state = ?, finished_at = ? WHERE id = ?",
+                (json.dumps(state), now, game["id"]),
+            )
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return db.execute("SELECT * FROM casino_games WHERE id = ?", (game["id"],)).fetchone()
+
+
+def cashout_hilo(db, user_id):
+    """Cash out an active Hi-Lo streak after at least 1 correct guess."""
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        game = open_hilo_game(db, user_id)
+        if game is None:
+            raise TradeError("No open Hi-Lo game to cash out.")
+        state = json.loads(game["state"])
+        if state["streak"] < 1:
+            raise TradeError("Win at least one guess before cashing out.")
+        mult = float(state["mult"])
+        payout = cents(game["bet"] * mult)
+        _casino_pay(db, user_id, payout, f"Hi-Lo: cashed out {state['streak']}-card streak ({mult:.2f}×), paid Ⓜ{payout:,.2f}")
+        record_big_win(db, user_id, "Hi-Lo", mult, payout)
+        _casino_house_take(db, game["bet"], payout)
+        db.execute(
+            "UPDATE casino_games SET status = 'done', result = 'win', payout = ?, state = ?, finished_at = ? WHERE id = ?",
+            (payout, json.dumps(state), now_str(), game["id"]),
+        )
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return db.execute("SELECT * FROM casino_games WHERE id = ?", (game["id"],)).fetchone()
+
+
+def hilo_view(game):
+    if game is None:
+        return None
+    st = json.loads(game["state"])
+    done = game["status"] == "done"
+    cards = [{"rank": c[:-1], "suit": c[-1], "red": c[-1] in ("♥", "♦")} for c in st["cards"][-6:]]
+    cur_card = st["cards"][-1]
+    opts = casino.hilo_options(cur_card) if not done else {}
+    mult = float(st["mult"])
+    cashout_val = cents(game["bet"] * mult) if st["streak"] >= 1 else 0.0
+    if done:
+        if game["result"] == "win":
+            msg, tone = f"Cashed out Ⓜ{game['payout']:,.2f} ({mult:.2f}× · {st['streak']} streak)!", "up"
+        else:
+            msg, tone = f"Wrong guess ({cur_card}) — lost Ⓜ{game['bet']:,.2f}.", "down"
+    elif st["streak"] >= 1:
+        msg, tone = f"{st['streak']} in a row · {mult:.2f}× (cash out Ⓜ{cashout_val:,.2f})", "up"
+    else:
+        msg, tone = f"Current card is {cur_card} — guess the next card!", "muted"
+    return {
+        "id": game["id"], "bet": game["bet"], "cards": cards, "current": cards[-1],
+        "streak": st["streak"], "mult": mult, "cashout_value": cashout_val,
+        "can_cashout": (not done) and st["streak"] >= 1,
+        "options": [{"key": k, "label": v[0], "step_mult": v[1]} for k, v in opts.items()],
+        "done": done, "result": game["result"], "payout": game["payout"],
+        "message": msg, "tone": tone,
+    }
+
+
+def open_tower_game(db, user_id):
+    return db.execute("SELECT * FROM casino_games WHERE user_id = ? AND game = 'tower' AND status = 'open'",
+                      (user_id,)).fetchone()
+
+
+def start_tower(db, user_id, bet, mode="easy"):
+    """Start an 8-row Tower (Doors) climb. Unborrowed cash only; open game counts at its bet in net worth."""
+    mode = mode if mode in casino.TOWER_MODES else "easy"
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        if not casino_enabled(db):
+            raise TradeError("The casino is closed right now.")
+        if open_tower_game(db, user_id):
+            raise TradeError("Finish or cash out your current Tower climb first.")
+        bet = _casino_check_bet(db, user_id, bet, allow_loans=False)
+        state = casino.new_tower_board(mode)
+        _casino_pay(db, user_id, -bet, f"Tower ({mode}): bet Ⓜ{bet:,.2f}")
+        cur = db.execute(
+            "INSERT INTO casino_games (user_id, game, bet, status, state, created_at) VALUES (?, 'tower', ?, 'open', ?, ?)",
+            (user_id, bet, json.dumps(state), now_str()),
+        )
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return db.execute("SELECT * FROM casino_games WHERE id = ?", (cur.lastrowid,)).fetchone()
+
+
+def pick_tower_door(db, user_id, door):
+    """Pick door `0..2` on the current row of the player's open Tower climb."""
+    if not isinstance(door, int) or not (0 <= door < casino.TOWER_DOORS):
+        raise TradeError("Pick a valid door.")
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        game = open_tower_game(db, user_id)
+        if game is None:
+            raise TradeError("Start a Tower climb first.")
+        state = json.loads(game["state"])
+        r_idx = state["row"]
+        if r_idx >= casino.TOWER_ROWS:
+            raise TradeError("Tower climb is already finished.")
+        now = now_str()
+        state["picks"].append(door)
+        if door in state["rows"][r_idx]:
+            state["hit"] = [r_idx, door]
+            _casino_house_take(db, game["bet"], 0.0)
+            db.execute(
+                "UPDATE casino_games SET status = 'done', result = 'lose', payout = 0, state = ?, finished_at = ? WHERE id = ?",
+                (json.dumps(state), now, game["id"]),
+            )
+        else:
+            state["row"] += 1
+            if state["row"] >= casino.TOWER_ROWS:
+                mult = casino.tower_multiplier(state["mode"], state["row"])
+                payout = cents(game["bet"] * mult)
+                _casino_pay(db, user_id, payout, f"Tower ({state['mode']}): reached the top ({mult:g}×), paid Ⓜ{payout:,.2f}")
+                record_big_win(db, user_id, "Tower", mult, payout)
+                _casino_house_take(db, game["bet"], payout)
+                db.execute(
+                    "UPDATE casino_games SET status = 'done', result = 'win', payout = ?, state = ?, finished_at = ? WHERE id = ?",
+                    (payout, json.dumps(state), now, game["id"]),
+                )
+            else:
+                db.execute("UPDATE casino_games SET state = ? WHERE id = ?", (json.dumps(state), game["id"]))
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return db.execute("SELECT * FROM casino_games WHERE id = ?", (game["id"],)).fetchone()
+
+
+def cashout_tower(db, user_id):
+    """Cash out an active Tower climb after clearing at least 1 row."""
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        game = open_tower_game(db, user_id)
+        if game is None:
+            raise TradeError("No open Tower climb to cash out.")
+        state = json.loads(game["state"])
+        cleared = state["row"]
+        if cleared < 1:
+            raise TradeError("Clear at least one row before cashing out.")
+        mult = casino.tower_multiplier(state["mode"], cleared)
+        payout = cents(game["bet"] * mult)
+        _casino_pay(db, user_id, payout, f"Tower ({state['mode']}): cashed out at row {cleared} ({mult:g}×), paid Ⓜ{payout:,.2f}")
+        record_big_win(db, user_id, "Tower", mult, payout)
+        _casino_house_take(db, game["bet"], payout)
+        db.execute(
+            "UPDATE casino_games SET status = 'done', result = 'win', payout = ?, state = ?, finished_at = ? WHERE id = ?",
+            (payout, json.dumps(state), now_str(), game["id"]),
+        )
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return db.execute("SELECT * FROM casino_games WHERE id = ?", (game["id"],)).fetchone()
+
+
+def tower_view(game):
+    if game is None:
+        return None
+    st = json.loads(game["state"])
+    done = game["status"] == "done"
+    cleared = st["row"]
+    mode = st["mode"]
+    mult = casino.tower_multiplier(mode, cleared)
+    next_mult = casino.tower_multiplier(mode, cleared + 1) if cleared < casino.TOWER_ROWS else mult
+    cashout_val = cents(game["bet"] * mult) if cleared >= 1 else 0.0
+    if done:
+        if game["result"] == "win":
+            msg, tone = f"Cashed out Ⓜ{game['payout']:,.2f} ({mult:g}× · row {cleared})!", "up"
+        else:
+            msg, tone = f"Boom! Wrong door on row {cleared + 1} — lost Ⓜ{game['bet']:,.2f}.", "down"
+    elif cleared >= 1:
+        msg, tone = f"Row {cleared}/{casino.TOWER_ROWS} · {mult:g}× (cash out Ⓜ{cashout_val:,.2f}) · next {next_mult:g}×", "up"
+    else:
+        msg, tone = f"{mode.title()} mode — pick a safe door on row 1 ({next_mult:g}×).", "muted"
+    return {
+        "id": game["id"], "bet": game["bet"], "mode": mode, "row": cleared,
+        "picks": st["picks"], "rows": st["rows"] if done else [], "hit": st.get("hit") if done else None,
+        "done": done, "result": game["result"], "payout": game["payout"],
+        "mult": mult, "next_mult": next_mult, "cashout_value": cashout_val,
+        "can_cashout": (not done) and cleared >= 1,
+        "message": msg, "tone": tone,
+    }
+
+
 def _casino_bet_from_form():
     try:
         return float(request.form.get("bet", "").replace(",", "").strip())
@@ -5963,9 +6986,12 @@ def _casino_bet_from_form():
 @app.get("/casino")
 def casino_page():
     db = get_db()
-    hand = last_slots = None
-    recent, totals, own_cash = [], None, 0.0
-    last_bets = {"slots": 10.0, "blackjack": 10.0}
+    hand = last_slots = last_plinko = mines = hilo = tower = None
+    recent, totals, own_cash, slots_cash = [], None, 0.0, 0.0
+    last_bets = {"slots": 10.0, "blackjack": 10.0, "plinko": 10.0, "mines": 10.0, "hilo": 10.0, "tower": 10.0}
+    last_plinko_risk = "medium"
+    last_mines_count = 5
+    last_tower_mode = "easy"
     if g.user:
         uid = g.user["id"]
         game = open_blackjack_hand(db, uid)
@@ -5980,20 +7006,54 @@ def casino_page():
                              (slot_id, uid)).fetchone()
             if row:
                 last_slots = slots_view(row)
-        for game_name in ("slots", "blackjack"):  # each bet box starts at what was bet last time
+        plinko_id = session.pop("casino_plinko", None)
+        if plinko_id:
+            row = db.execute("SELECT * FROM casino_games WHERE id = ? AND user_id = ? AND game = 'plinko'",
+                             (plinko_id, uid)).fetchone()
+            if row:
+                last_plinko = plinko_view(row)
+        m_game = open_mines_game(db, uid)
+        if m_game is None and session.get("casino_mines"):
+            m_game = db.execute("SELECT * FROM casino_games WHERE id = ? AND user_id = ? AND game = 'mines'",
+                                (session["casino_mines"], uid)).fetchone()
+        mines = mines_view(m_game)
+        h_game = open_hilo_game(db, uid)
+        if h_game is None and session.get("casino_hilo"):
+            h_game = db.execute("SELECT * FROM casino_games WHERE id = ? AND user_id = ? AND game = 'hilo'",
+                                (session["casino_hilo"], uid)).fetchone()
+        hilo = hilo_view(h_game)
+        t_game = open_tower_game(db, uid)
+        if t_game is None and session.get("casino_tower"):
+            t_game = db.execute("SELECT * FROM casino_games WHERE id = ? AND user_id = ? AND game = 'tower'",
+                                (session["casino_tower"], uid)).fetchone()
+        tower = tower_view(t_game)
+        for game_name in ("slots", "blackjack", "plinko", "mines", "hilo", "tower"):  # each bet box starts at what was bet last time
             row = db.execute("SELECT bet, state FROM casino_games WHERE user_id = ? AND game = ? ORDER BY id DESC "
                              "LIMIT 1", (uid, game_name)).fetchone()
             if row:
-                doubled = game_name == "blackjack" and json.loads(row["state"]).get("doubled")
+                st_r = json.loads(row["state"])
+                doubled = game_name == "blackjack" and st_r.get("doubled")
                 last_bets[game_name] = cents(row["bet"] / 2 if doubled else row["bet"])
+                if game_name == "plinko" and st_r.get("risk") in casino.PLINKO_TABLES:
+                    last_plinko_risk = st_r["risk"]
+                if game_name == "mines" and st_r.get("mine_count"):
+                    last_mines_count = int(st_r["mine_count"])
+                if game_name == "tower" and st_r.get("mode") in casino.TOWER_MODES:
+                    last_tower_mode = st_r["mode"]
         recent = db.execute("SELECT * FROM casino_games WHERE user_id = ? AND status = 'done' "
                             "ORDER BY id DESC LIMIT 10", (uid,)).fetchall()
         totals = db.execute("SELECT COUNT(*) AS n, COALESCE(SUM(bet), 0) AS bet, COALESCE(SUM(payout), 0) AS paid "
                             "FROM casino_games WHERE user_id = ? AND status = 'done'", (uid,)).fetchone()
         own_cash = g.user["balance"]
+        slots_cash, _ = unborrowed_cash(db, uid)
     paytable = [(casino.slot_emoji(k) * 3, v[2]) for k, v in reversed(list(casino.SLOT_SYMBOLS.items()))]
-    return render_template("casino.html", hand=hand, last_slots=last_slots, recent=recent, totals=totals,
-                           own_cash=own_cash, last_bets=last_bets, paytable=paytable, two_cherries=casino.SLOT_TWO_CHERRIES,
+    return render_template("casino.html", hand=hand, last_slots=last_slots, last_plinko=last_plinko, mines=mines,
+                           hilo=hilo, tower=tower, recent=recent, totals=totals, own_cash=own_cash, slots_cash=slots_cash,
+                           last_bets=last_bets, last_plinko_risk=last_plinko_risk, last_mines_count=last_mines_count,
+                           last_tower_mode=last_tower_mode, TOWER_MODES=casino.TOWER_MODES, TOWER_ROWS=casino.TOWER_ROWS,
+                           TOWER_DOORS=casino.TOWER_DOORS,
+                           PLINKO_TABLES=casino.PLINKO_TABLES, MINES_PRESETS=casino.MINES_PRESETS,
+                           MINES_TILES=casino.MINES_TILES, paytable=paytable, two_cherries=casino.SLOT_TWO_CHERRIES,
                            cherry_emoji=casino.slot_emoji("cherry"),
                            overdue_message=overdue_block(db, g.user["id"]) if g.user else None)
 
@@ -6016,11 +7076,241 @@ def casino_slots():
         return redirect(url_for("casino_page") + "#slots")
     if wants_json:
         after = db.execute("SELECT balance FROM users WHERE id = ?", (g.user["id"],)).fetchone()["balance"]
-        return jsonify(ok=True, balance_from=before, balance=after, win=row["payout"] > row["bet"], **slots_view(row))
+        slots_avail, _ = unborrowed_cash(db, g.user["id"])
+        return jsonify(ok=True, balance_from=before, balance=after, slots_cash=slots_avail,
+                       win=row["payout"] > row["bet"], **slots_view(row))
     session["casino_spin"] = row["id"]
     # the top bar keeps the old balance until the last reel stops (see SLOT_REVEAL_MS in app.js)
     session["celebrate"] = {"kind": "casino", "from": before, "delay": "slots", "win": row["payout"] > row["bet"]}
     return redirect(url_for("casino_page") + "#slots")
+
+
+@app.post("/casino/plinko")
+@login_required
+def casino_plinko():
+    wants_json = request.headers.get("X-Requested-With") == "fetch"
+    if _casino_rate_limited(quiet=wants_json):
+        return jsonify(ok=False, error=CASINO_TOO_FAST) if wants_json else redirect(url_for("casino_page") + "#plinko")
+    db = get_db()
+    risk = (request.form.get("risk") or "medium").strip().lower()
+    try:
+        before = g.user["balance"]
+        row = play_plinko(db, g.user["id"], _casino_bet_from_form(), risk=risk)
+    except TradeError as e:
+        if wants_json:
+            return jsonify(ok=False, error=str(e))
+        flash(str(e), "error")
+        return redirect(url_for("casino_page") + "#plinko")
+    if wants_json:
+        after = db.execute("SELECT balance FROM users WHERE id = ?", (g.user["id"],)).fetchone()["balance"]
+        slots_avail, _ = unborrowed_cash(db, g.user["id"])
+        return jsonify(ok=True, balance_from=before, balance=after, slots_cash=slots_avail,
+                       win=row["payout"] > row["bet"], **plinko_view(row))
+    session["casino_plinko"] = row["id"]
+    return redirect(url_for("casino_page") + "#plinko")
+
+
+@app.post("/casino/mines/start")
+@login_required
+def casino_mines_start():
+    wants_json = request.headers.get("X-Requested-With") == "fetch"
+    if _casino_rate_limited(quiet=wants_json):
+        return jsonify(ok=False, error=CASINO_TOO_FAST) if wants_json else redirect(url_for("casino_page") + "#mines")
+    db = get_db()
+    try:
+        mc = int(request.form.get("mines", "5"))
+    except ValueError:
+        mc = 5
+    try:
+        before = g.user["balance"]
+        row = start_mines(db, g.user["id"], _casino_bet_from_form(), mine_count=mc)
+        session["casino_mines"] = row["id"]
+    except TradeError as e:
+        if wants_json:
+            return jsonify(ok=False, error=str(e))
+        flash(str(e), "error")
+        return redirect(url_for("casino_page") + "#mines")
+    if wants_json:
+        after = db.execute("SELECT balance FROM users WHERE id = ?", (g.user["id"],)).fetchone()["balance"]
+        slots_avail, _ = unborrowed_cash(db, g.user["id"])
+        return jsonify(ok=True, balance_from=before, balance=after, slots_cash=slots_avail, **mines_view(row))
+    return redirect(url_for("casino_page") + "#mines")
+
+
+@app.post("/casino/mines/reveal")
+@login_required
+def casino_mines_reveal():
+    wants_json = request.headers.get("X-Requested-With") == "fetch"
+    db = get_db()
+    try:
+        tile = int(request.form.get("tile", "-1"))
+        before = g.user["balance"]
+        row = reveal_mines_tile(db, g.user["id"], tile)
+        session["casino_mines"] = row["id"]
+    except (ValueError, TradeError) as e:
+        if wants_json:
+            return jsonify(ok=False, error=str(e) or "Invalid tile.")
+        flash(str(e) or "Invalid tile.", "error")
+        return redirect(url_for("casino_page") + "#mines")
+    if wants_json:
+        after = db.execute("SELECT balance FROM users WHERE id = ?", (g.user["id"],)).fetchone()["balance"]
+        slots_avail, _ = unborrowed_cash(db, g.user["id"])
+        return jsonify(ok=True, balance_from=before, balance=after, slots_cash=slots_avail, **mines_view(row))
+    return redirect(url_for("casino_page") + "#mines")
+
+
+@app.post("/casino/mines/cashout")
+@login_required
+def casino_mines_cashout():
+    wants_json = request.headers.get("X-Requested-With") == "fetch"
+    db = get_db()
+    try:
+        before = g.user["balance"]
+        row = cashout_mines(db, g.user["id"])
+        session["casino_mines"] = row["id"]
+    except TradeError as e:
+        if wants_json:
+            return jsonify(ok=False, error=str(e))
+        flash(str(e), "error")
+        return redirect(url_for("casino_page") + "#mines")
+    if wants_json:
+        after = db.execute("SELECT balance FROM users WHERE id = ?", (g.user["id"],)).fetchone()["balance"]
+        slots_avail, _ = unborrowed_cash(db, g.user["id"])
+        return jsonify(ok=True, balance_from=before, balance=after, slots_cash=slots_avail, **mines_view(row))
+    return redirect(url_for("casino_page") + "#mines")
+
+
+@app.post("/casino/hilo/start")
+@login_required
+def casino_hilo_start():
+    wants_json = request.headers.get("X-Requested-With") == "fetch"
+    if _casino_rate_limited(quiet=wants_json):
+        return jsonify(ok=False, error=CASINO_TOO_FAST) if wants_json else redirect(url_for("casino_page") + "#hilo")
+    db = get_db()
+    try:
+        before = g.user["balance"]
+        row = start_hilo(db, g.user["id"], _casino_bet_from_form())
+        session["casino_hilo"] = row["id"]
+    except TradeError as e:
+        if wants_json:
+            return jsonify(ok=False, error=str(e))
+        flash(str(e), "error")
+        return redirect(url_for("casino_page") + "#hilo")
+    if wants_json:
+        after = db.execute("SELECT balance FROM users WHERE id = ?", (g.user["id"],)).fetchone()["balance"]
+        slots_avail, _ = unborrowed_cash(db, g.user["id"])
+        return jsonify(ok=True, balance_from=before, balance=after, slots_cash=slots_avail, **hilo_view(row))
+    return redirect(url_for("casino_page") + "#hilo")
+
+
+@app.post("/casino/hilo/guess")
+@login_required
+def casino_hilo_guess():
+    wants_json = request.headers.get("X-Requested-With") == "fetch"
+    db = get_db()
+    choice = (request.form.get("choice") or "").strip().lower()
+    try:
+        before = g.user["balance"]
+        row = guess_hilo(db, g.user["id"], choice)
+        session["casino_hilo"] = row["id"]
+    except TradeError as e:
+        if wants_json:
+            return jsonify(ok=False, error=str(e))
+        flash(str(e), "error")
+        return redirect(url_for("casino_page") + "#hilo")
+    if wants_json:
+        after = db.execute("SELECT balance FROM users WHERE id = ?", (g.user["id"],)).fetchone()["balance"]
+        slots_avail, _ = unborrowed_cash(db, g.user["id"])
+        return jsonify(ok=True, balance_from=before, balance=after, slots_cash=slots_avail, **hilo_view(row))
+    return redirect(url_for("casino_page") + "#hilo")
+
+
+@app.post("/casino/hilo/cashout")
+@login_required
+def casino_hilo_cashout():
+    wants_json = request.headers.get("X-Requested-With") == "fetch"
+    db = get_db()
+    try:
+        before = g.user["balance"]
+        row = cashout_hilo(db, g.user["id"])
+        session["casino_hilo"] = row["id"]
+    except TradeError as e:
+        if wants_json:
+            return jsonify(ok=False, error=str(e))
+        flash(str(e), "error")
+        return redirect(url_for("casino_page") + "#hilo")
+    if wants_json:
+        after = db.execute("SELECT balance FROM users WHERE id = ?", (g.user["id"],)).fetchone()["balance"]
+        slots_avail, _ = unborrowed_cash(db, g.user["id"])
+        return jsonify(ok=True, balance_from=before, balance=after, slots_cash=slots_avail, **hilo_view(row))
+    return redirect(url_for("casino_page") + "#hilo")
+
+
+@app.post("/casino/tower/start")
+@login_required
+def casino_tower_start():
+    wants_json = request.headers.get("X-Requested-With") == "fetch"
+    if _casino_rate_limited(quiet=wants_json):
+        return jsonify(ok=False, error=CASINO_TOO_FAST) if wants_json else redirect(url_for("casino_page") + "#tower")
+    db = get_db()
+    mode = (request.form.get("mode") or "easy").strip().lower()
+    try:
+        before = g.user["balance"]
+        row = start_tower(db, g.user["id"], _casino_bet_from_form(), mode=mode)
+        session["casino_tower"] = row["id"]
+    except TradeError as e:
+        if wants_json:
+            return jsonify(ok=False, error=str(e))
+        flash(str(e), "error")
+        return redirect(url_for("casino_page") + "#tower")
+    if wants_json:
+        after = db.execute("SELECT balance FROM users WHERE id = ?", (g.user["id"],)).fetchone()["balance"]
+        slots_avail, _ = unborrowed_cash(db, g.user["id"])
+        return jsonify(ok=True, balance_from=before, balance=after, slots_cash=slots_avail, **tower_view(row))
+    return redirect(url_for("casino_page") + "#tower")
+
+
+@app.post("/casino/tower/pick")
+@login_required
+def casino_tower_pick():
+    wants_json = request.headers.get("X-Requested-With") == "fetch"
+    db = get_db()
+    try:
+        door = int(request.form.get("door", "-1"))
+        before = g.user["balance"]
+        row = pick_tower_door(db, g.user["id"], door)
+        session["casino_tower"] = row["id"]
+    except (ValueError, TradeError) as e:
+        if wants_json:
+            return jsonify(ok=False, error=str(e) or "Invalid door.")
+        flash(str(e) or "Invalid door.", "error")
+        return redirect(url_for("casino_page") + "#tower")
+    if wants_json:
+        after = db.execute("SELECT balance FROM users WHERE id = ?", (g.user["id"],)).fetchone()["balance"]
+        slots_avail, _ = unborrowed_cash(db, g.user["id"])
+        return jsonify(ok=True, balance_from=before, balance=after, slots_cash=slots_avail, **tower_view(row))
+    return redirect(url_for("casino_page") + "#tower")
+
+
+@app.post("/casino/tower/cashout")
+@login_required
+def casino_tower_cashout():
+    wants_json = request.headers.get("X-Requested-With") == "fetch"
+    db = get_db()
+    try:
+        before = g.user["balance"]
+        row = cashout_tower(db, g.user["id"])
+        session["casino_tower"] = row["id"]
+    except TradeError as e:
+        if wants_json:
+            return jsonify(ok=False, error=str(e))
+        flash(str(e), "error")
+        return redirect(url_for("casino_page") + "#tower")
+    if wants_json:
+        after = db.execute("SELECT balance FROM users WHERE id = ?", (g.user["id"],)).fetchone()["balance"]
+        slots_avail, _ = unborrowed_cash(db, g.user["id"])
+        return jsonify(ok=True, balance_from=before, balance=after, slots_cash=slots_avail, **tower_view(row))
+    return redirect(url_for("casino_page") + "#tower")
 
 
 @app.post("/casino/blackjack/deal")
@@ -7093,9 +8383,22 @@ def list_users(db):
     return rows, {"q": q, "filter": flt, "page": page, "pages": pages, "total": total, "filters": USER_FILTERS}
 
 
+SETTINGS_TTL = 15.0  # short TTL keeps multi-worker hosts (like PythonAnywhere) fresh while avoiding 4-5 reads/request
+_settings_cache = {}
+
+
+def _clear_settings_cache():
+    _settings_cache.pop(DB_PATH, None)
+
+
 def get_setting(db, key):
-    row = db.execute("SELECT value FROM site_settings WHERE key = ?", (key,)).fetchone()
-    return row["value"] if row else ""
+    now_t = time.time()
+    entry = _settings_cache.get(DB_PATH)
+    if entry and not app.config.get("TESTING") and now_t - entry[0] < SETTINGS_TTL:
+        return entry[1].get(key, "")
+    rows = {r["key"]: r["value"] for r in db.execute("SELECT key, value FROM site_settings")}
+    _settings_cache[DB_PATH] = (now_t, rows)
+    return rows.get(key, "")
 
 
 @app.route("/admin")
@@ -7874,7 +9177,7 @@ def delete_account(db, user_id):
         for r in db.execute("SELECT DISTINCT market_id FROM trades WHERE user_id = ? ORDER BY market_id",
                             (user_id,)).fetchall():
             reversed_total += refund_user_in_market(db, user_id, r["market_id"], "Refund (account deleted)")
-        for table in ("casino_games", "line_bets", "lottery_tickets", "limit_orders", "positions", "trades", "comments", "disputes", "market_blocks", "market_entries",
+        for table in ("market_stars", "casino_games", "line_bets", "lottery_tickets", "limit_orders", "positions", "trades", "comments", "disputes", "market_blocks", "market_entries",
                       "activity", "comment_mutes", "trade_bans", "proposals"):
             db.execute(f"DELETE FROM {table} WHERE user_id = ?", (user_id,))
         db.execute("DELETE FROM market_entries WHERE creator_id = ?", (user_id,))
@@ -8128,10 +9431,12 @@ def admin_announcement():
         db.execute("INSERT INTO site_settings (key, value, updated_at) VALUES ('announcement', ?, ?) "
                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
                    (text, now_str()))
+        _clear_settings_cache()
         log_audit("site.announcement", "site", "announcement", "Announcement", text)
         flash("Announcement published.", "success")
     else:
         db.execute("DELETE FROM site_settings WHERE key = 'announcement'")
+        _clear_settings_cache()
         log_audit("site.announcement", "site", "announcement", "Announcement", "(cleared)")
         flash("Announcement cleared.", "success")
     return redirect(url_for("admin") + "#announcement")
@@ -8621,6 +9926,7 @@ def set_setting(db, key, value):
                    (key, value, now_str()))
     else:
         db.execute("DELETE FROM site_settings WHERE key = ?", (key,))
+    _clear_settings_cache()
 
 
 def decode_risk(row):

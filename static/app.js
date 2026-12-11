@@ -45,11 +45,16 @@ function drawChart(el, history, allLabels, endTime, lines, tz, colors, lineMode)
   const labels = allLabels.slice(0, lines || allLabels.length);
   const color = i => (colors && colors[i]) || `var(--c${i})`;
   const fmtLineVal = v => {
+    const pre = (lineMode && lineMode.prefix) || '';
+    if (lineMode && lineMode.money) {
+      const n = Math.abs(v) >= 1000 ? `${(v / 1000).toFixed(1).replace(/\.0$/, '')}k` : Math.round(v).toLocaleString();
+      return pre + n;
+    }
     const num = (Math.round(v * 10) / 10).toFixed(1).replace(/\.0$/, '');
     const u = (lineMode && lineMode.unit) || '';
-    return u ? (num + (/^[A-Za-z0-9]/.test(u) ? ' ' + u : u)) : num;
+    return pre + (u ? (num + (/^[A-Za-z0-9]/.test(u) ? ' ' + u : u)) : num);
   };
-  const L = lineMode ? 50 : 38, R = 10, T = 12, B = 26;
+  const L = lineMode ? (lineMode.money ? 58 : 50) : 38, R = 10, T = 12, B = 26;
   let W = 640, H = 230;  // set from the element's width on each render so text stays 11px on phones
   let all, end;
   const load = h => {
@@ -1046,28 +1051,37 @@ function setupBetBar() {
   const empty = document.getElementById('empty-state');
   const extras = document.querySelectorAll('[data-default-only]');  // spotlight and movers: default view only
   const tabs = [...bar.querySelectorAll('[data-status]')], chips = [...bar.querySelectorAll('[data-cat]')];
+  const searchInput = document.getElementById('market-search');
+  const starChip = bar.querySelector('[data-starred-only]');
   const params = new URLSearchParams(location.search);
   let status = tabs.some(t => t.dataset.status === params.get('status')) ? params.get('status') : 'open';
   let cat = chips.some(c => c.dataset.cat === params.get('cat')) ? params.get('cat') : '';
+  let query = '';
+  let starredOnly = false;
   const matches = (state, s) => s === 'all' || state === s || (s === 'closed' && ['closed', 'proposed', 'disputed'].includes(state));
+  const cardText = new Map(cards.map(c => [c, ((c.querySelector('h3')?.textContent || '') + ' ' + (c.dataset.cat || '')).toLowerCase()]));
 
   function apply(animate) {
     let shown = 0;
     for (const card of cards) {
-      const ok = matches(card.dataset.state, status) && (!cat || card.dataset.cat === cat);
+      const ok = matches(card.dataset.state, status)
+        && (!cat || card.dataset.cat === cat)
+        && (!starredOnly || card.classList.contains('is-starred'))
+        && (!query || cardText.get(card).includes(query));
       card.hidden = !ok;
       if (ok) {
-        if (animate) { card.style.setProperty('--i', shown); card.classList.remove('rise'); void card.offsetWidth; card.classList.add('rise'); }
+        if (animate && shown < 12) { card.style.setProperty('--i', shown); card.classList.remove('rise'); void card.offsetWidth; card.classList.add('rise'); }
         shown++;
       }
     }
     tabs.forEach(t => { const on = t.dataset.status === status; t.classList.toggle('active', on); t.setAttribute('aria-pressed', on); });
-    chips.forEach(c => { const on = c.dataset.cat === cat; c.classList.toggle('active', on); c.setAttribute('aria-pressed', on); });
-    const filtered = status !== 'open' || !!cat;
+    chips.forEach(c => { const on = !starredOnly && c.dataset.cat === cat; c.classList.toggle('active', on); c.setAttribute('aria-pressed', on); });
+    if (starChip) { starChip.classList.toggle('active', starredOnly); starChip.setAttribute('aria-pressed', starredOnly); }
+    const filtered = status !== 'open' || !!cat || !!query || starredOnly;
     extras.forEach(x => { x.hidden = filtered; });
     empty.hidden = shown > 0;
     document.getElementById('empty-title').innerHTML = `<strong>${filtered ? 'No markets match these filters.' : 'No open markets right now.'}</strong>`;
-    document.getElementById('empty-hint').textContent = filtered ? 'Try another topic or status.' : 'Check back soon, or propose one yourself.';
+    document.getElementById('empty-hint').textContent = filtered ? 'Try another search, topic, or status.' : 'Check back soon, or propose one yourself.';
     document.getElementById('clear-filters').hidden = !filtered;
     const q = new URLSearchParams();
     if (status !== 'open') q.set('status', status);
@@ -1078,14 +1092,30 @@ function setupBetBar() {
     chips.forEach(c => { const p = new URLSearchParams(); p.set('status', status); if (c.dataset.cat) p.set('cat', c.dataset.cat); c.href = `/?${p}`; });
   }
   bar.addEventListener('click', e => {
+    if (starChip && e.target.closest('[data-starred-only]')) {
+      starredOnly = !starredOnly;
+      apply(true);
+      return;
+    }
     const tab = e.target.closest('[data-status]'), chip = e.target.closest('[data-cat]');
     if (!tab && !chip || e.metaKey || e.ctrlKey || e.shiftKey) return;
     e.preventDefault();
-    if (tab) status = tab.dataset.status; else cat = chip.dataset.cat;
+    if (tab) status = tab.dataset.status; else { cat = chip.dataset.cat; starredOnly = false; }
     if (chip) chip.scrollIntoView({ behavior: reducedMotion() ? 'auto' : 'smooth', block: 'nearest', inline: 'center' });
     apply(true);
   });
-  document.getElementById('clear-filters').addEventListener('click', e => { e.preventDefault(); status = 'open'; cat = ''; apply(true); });
+  if (searchInput) {
+    searchInput.addEventListener('input', () => {
+      query = searchInput.value.trim().toLowerCase();
+      apply(false);
+    });
+  }
+  document.getElementById('clear-filters').addEventListener('click', e => {
+    e.preventDefault();
+    status = 'open'; cat = ''; query = ''; starredOnly = false;
+    if (searchInput) searchInput.value = '';
+    apply(true);
+  });
 })();
 
 
@@ -1303,7 +1333,42 @@ document.querySelectorAll('form[data-slot-form]').forEach(form => {
                ['--gold', '--yes', '--brand', '--ink'].map(n => css.getPropertyValue(n).trim()));
     }
     setBalance(res.balance_from, res.balance);
+    if (typeof res.slots_cash === 'number') {
+      const sc = document.querySelector('[data-slots-cash]');
+      if (sc) sc.textContent = fmt(res.slots_cash);
+    }
     spinning = false; btn.disabled = false; btn.textContent = label;
+  });
+});
+
+// Per-user market star toggle (pins starred markets to the top of the Markets page).
+document.querySelectorAll('[data-star-form]').forEach(form => {
+  form.addEventListener('submit', async e => {
+    e.preventDefault();
+    const btn = form.querySelector('.star-btn');
+    if (!btn || btn.disabled) return;
+    btn.disabled = true;
+    try {
+      const resp = await fetch(form.action, {
+        method: 'POST',
+        body: new FormData(form),
+        headers: { 'X-Requested-With': 'fetch' },
+      });
+      if (!resp.ok) { form.submit(); return; }
+      const data = await resp.json();
+      if (!data.ok) return;
+      const on = !!data.starred;
+      btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+      btn.title = on ? 'Unstar market' : 'Star market (pins to top)';
+      const icon = btn.querySelector('[aria-hidden="true"]');
+      if (icon) icon.textContent = on ? '★' : '☆';
+      const card = form.closest('.market-card');
+      if (card) card.classList.toggle('is-starred', on);
+    } catch (_) {
+      form.submit();
+    } finally {
+      btn.disabled = false;
+    }
   });
 });
 
@@ -1491,3 +1556,455 @@ document.querySelectorAll('form[data-bulk-sell-form]').forEach(form => {
   });
   sync();
 });
+
+
+// Shared live balance updater for all in-place casino games (Plinko, Mines, Hi-Lo, Tower).
+function updateCasinoBalance(from, to, slotsCash) {
+  const bal = document.querySelector('.balance');
+  const valueEl = bal && bal.querySelector('[data-balance-value]');
+  if (bal && valueEl && typeof to === 'number') {
+    bal.dataset.balance = to;
+    if (typeof from === 'number' && from !== to) {
+      tween(valueEl, from, to, 650, fmt);
+      bal.classList.remove('pulse-up', 'pulse-down'); void bal.offsetWidth;
+      bal.classList.add(to > from ? 'pulse-up' : 'pulse-down');
+    } else {
+      valueEl.textContent = fmt(to);
+    }
+  }
+  if (typeof to === 'number') {
+    document.querySelectorAll('[data-own-cash]').forEach(el => { el.textContent = fmt(to); });
+  }
+  if (typeof slotsCash === 'number') {
+    document.querySelectorAll('[data-slots-cash]').forEach(el => { el.textContent = fmt(slotsCash); });
+  }
+}
+
+// Casino: Plinko animated drop & Mines interactive 5x5 grid.
+(function setupPlinkoAndMines() {
+  const syncCash = updateCasinoBalance;
+
+  // --- Plinko ---
+  const pCard = document.getElementById('plinko');
+  if (pCard) {
+    const canvas = pCard.querySelector('[data-plinko-canvas]');
+    const bucketsEl = pCard.querySelector('[data-plinko-buckets]');
+    const riskSel = pCard.querySelector('[data-plinko-risk]');
+    const resultEl = pCard.querySelector('[data-plinko-result]');
+    const form = pCard.querySelector('[data-plinko-form]');
+    let tables = {};
+    try { tables = JSON.parse(pCard.dataset.plinkoTables || '{}'); } catch (_) {}
+    const ROWS = 8;
+
+    const drawBoard = (ball) => {
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d');
+      const W = canvas.width, H = canvas.height;
+      ctx.clearRect(0, 0, W, H);
+      const css = getComputedStyle(document.documentElement);
+      const pegColor = css.getPropertyValue('--muted').trim() || '#666';
+      const ballColor = css.getPropertyValue('--gold').trim() || '#c99a1c';
+      const topY = 22, botY = H - 16, rowH = (botY - topY) / ROWS;
+      const gapX = (W - 36) / (ROWS + 1);
+      ctx.fillStyle = pegColor;
+      for (let r = 0; r < ROWS; r++) {
+        const count = r + 3;
+        const rowW = (count - 1) * gapX;
+        const startX = (W - rowW) / 2;
+        const y = topY + r * rowH;
+        for (let c = 0; c < count; c++) {
+          ctx.beginPath();
+          ctx.arc(startX + c * gapX, y, 3, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      if (ball) {
+        ctx.fillStyle = ballColor;
+        ctx.beginPath();
+        ctx.arc(ball.x, ball.y, 6, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    };
+    drawBoard(null);
+
+    if (riskSel && bucketsEl) {
+      riskSel.addEventListener('change', () => {
+        const mults = tables[riskSel.value] || [];
+        bucketsEl.innerHTML = mults.map((m, i) => {
+          const cls = m >= 5 ? 'hi' : (m >= 1 ? 'mid' : 'lo');
+          return `<span class="plinko-bucket ${cls}" data-bucket="${i}">${m}×</span>`;
+        }).join('');
+      });
+    }
+
+    if (form) {
+      let dropping = false;
+      form.addEventListener('submit', async e => {
+        e.preventDefault();
+        if (dropping) return;
+        const btn = form.querySelector('button');
+        const label = btn.textContent;
+        dropping = true; btn.disabled = true; btn.textContent = 'Dropping…';
+        bucketsEl.querySelectorAll('.hit').forEach(b => b.classList.remove('hit'));
+        let res;
+        try {
+          res = await (await fetch(form.action, {
+            method: 'POST', body: new FormData(form), headers: { 'X-Requested-With': 'fetch' },
+          })).json();
+        } catch (_) {
+          form.submit(); return;
+        }
+        if (!res || !res.ok) {
+          resultEl.className = 'slot-result down';
+          resultEl.textContent = (res && res.error) || 'Could not drop ball.';
+          dropping = false; btn.disabled = false; btn.textContent = label;
+          return;
+        }
+        // Build waypoints from server L/R path
+        const W = canvas.width, H = canvas.height;
+        const topY = 22, botY = H - 16, rowH = (botY - topY) / ROWS;
+        const gapX = (W - 36) / (ROWS + 1);
+        const pts = [{ x: W / 2, y: 8 }];
+        let pos = 0;
+        for (let r = 0; r < res.path.length; r++) {
+          pos += res.path[r] ? 0.5 : -0.5;
+          pts.push({ x: W / 2 + pos * gapX, y: topY + (r + 1) * rowH });
+        }
+        if (!reducedMotion()) {
+          const totalMs = 900;
+          const t0 = performance.now();
+          await new Promise(resolve => {
+            const tick = now => {
+              const u = Math.min(1, (now - t0) / totalMs);
+              const seg = u * (pts.length - 1);
+              const i = Math.min(pts.length - 2, Math.floor(seg));
+              const f = seg - i;
+              const a = pts[i], b = pts[i + 1];
+              const x = a.x + (b.x - a.x) * f;
+              const arc = Math.sin(f * Math.PI) * 5;
+              const y = a.y + (b.y - a.y) * f - arc;
+              drawBoard({ x, y });
+              if (u < 1) requestAnimationFrame(tick);
+              else resolve();
+            };
+            requestAnimationFrame(tick);
+          });
+        }
+        drawBoard(pts[pts.length - 1]);
+        const bEl = bucketsEl.querySelector(`[data-bucket="${res.bucket}"]`);
+        if (bEl) bEl.classList.add('hit');
+        resultEl.className = `slot-result ${res.tone}`;
+        resultEl.textContent = res.message;
+        syncCash(res.balance_from, res.balance, res.slots_cash);
+        dropping = false; btn.disabled = false; btn.textContent = label;
+      });
+    }
+  }
+
+  // --- Mines ---
+  const mCard = document.getElementById('mines');
+  if (mCard) {
+    const grid = mCard.querySelector('[data-mines-grid]');
+    const resultEl = mCard.querySelector('[data-mines-result]');
+    const metaEl = mCard.querySelector('[data-mines-meta]');
+    const startForm = mCard.querySelector('[data-mines-start-form]');
+    const cashWrap = mCard.querySelector('[data-mines-cashout-wrap]');
+    const cashForm = mCard.querySelector('[data-mines-cashout-form]');
+    const cashBtn = mCard.querySelector('[data-mines-cashout-btn]');
+    const csrfToken = mCard.dataset.csrf;
+    const revealUrl = mCard.dataset.minesRevealUrl;
+    let busy = false;
+
+    const renderMines = data => {
+      const rev = new Set(data.revealed || []);
+      const mines = new Set(data.mines || []);
+      grid.dataset.active = data.done ? '0' : '1';
+      grid.querySelectorAll('[data-mine-tile]').forEach(btn => {
+        const idx = parseInt(btn.dataset.mineTile, 10);
+        btn.className = 'mine-tile';
+        if (data.done && data.hit === idx) {
+          btn.classList.add('boom'); btn.textContent = '💥'; btn.disabled = true;
+        } else if (data.done && mines.has(idx)) {
+          btn.classList.add('mine'); btn.textContent = '💣'; btn.disabled = true;
+        } else if (rev.has(idx)) {
+          btn.classList.add('safe'); btn.textContent = '💎'; btn.disabled = true;
+        } else {
+          btn.textContent = '·'; btn.disabled = !!data.done;
+        }
+      });
+      if (metaEl) metaEl.textContent = `Bet Ⓜ${fmt(data.bet)} · ${data.mine_count} mines`;
+      if (resultEl) { resultEl.className = `slot-result ${data.tone}`; resultEl.textContent = data.message; }
+      if (cashWrap) cashWrap.hidden = !!data.done;
+      if (startForm) startForm.hidden = !data.done;
+      if (cashBtn) {
+        cashBtn.disabled = !data.can_cashout;
+        cashBtn.textContent = data.can_cashout
+          ? `Cash out Ⓜ${fmt(data.cashout_value)} (${data.mult.toFixed(2)}×)`
+          : 'Reveal a safe tile to cash out';
+      }
+      syncCash(data.balance_from, data.balance, data.slots_cash);
+    };
+
+    if (startForm) {
+      startForm.addEventListener('submit', async e => {
+        e.preventDefault();
+        if (busy) return;
+        busy = true;
+        try {
+          const res = await (await fetch(startForm.action, {
+            method: 'POST', body: new FormData(startForm), headers: { 'X-Requested-With': 'fetch' },
+          })).json();
+          if (!res || !res.ok) {
+            resultEl.className = 'slot-result down';
+            resultEl.textContent = (res && res.error) || 'Could not start Mines.';
+          } else {
+            renderMines(res);
+          }
+        } catch (_) { startForm.submit(); }
+        finally { busy = false; }
+      });
+    }
+
+    if (grid) {
+      grid.addEventListener('click', async e => {
+        const btn = e.target.closest('[data-mine-tile]');
+        if (!btn || btn.disabled || busy || grid.dataset.active !== '1') return;
+        busy = true;
+        const fd = new FormData();
+        fd.append('csrf_token', csrfToken);
+        fd.append('tile', btn.dataset.mineTile);
+        try {
+          const res = await (await fetch(revealUrl, {
+            method: 'POST', body: fd, headers: { 'X-Requested-With': 'fetch' },
+          })).json();
+          if (!res || !res.ok) {
+            resultEl.className = 'slot-result down';
+            resultEl.textContent = (res && res.error) || 'Could not reveal tile.';
+          } else {
+            renderMines(res);
+          }
+        } catch (_) { window.location.reload(); }
+        finally { busy = false; }
+      });
+    }
+
+    if (cashForm) {
+      cashForm.addEventListener('submit', async e => {
+        e.preventDefault();
+        if (busy) return;
+        busy = true;
+        try {
+          const res = await (await fetch(cashForm.action, {
+            method: 'POST', body: new FormData(cashForm), headers: { 'X-Requested-With': 'fetch' },
+          })).json();
+          if (!res || !res.ok) {
+            resultEl.className = 'slot-result down';
+            resultEl.textContent = (res && res.error) || 'Could not cash out.';
+          } else {
+            renderMines(res);
+          }
+        } catch (_) { cashForm.submit(); }
+        finally { busy = false; }
+      });
+    }
+  }
+})();
+
+
+// Casino: Hi-Lo card streak interactive controller.
+(function setupHiLo() {
+  const card = document.getElementById('hilo');
+  if (!card) return;
+  const cardsEl = card.querySelector('[data-hilo-cards]');
+  const resultEl = card.querySelector('[data-hilo-result]');
+  const metaEl = card.querySelector('[data-hilo-meta]');
+  const playEl = card.querySelector('[data-hilo-play]');
+  const optsEl = card.querySelector('[data-hilo-options]');
+  const startForm = card.querySelector('[data-hilo-start-form]');
+  const cashForm = card.querySelector('[data-hilo-cashout-form]');
+  const cashBtn = card.querySelector('[data-hilo-cashout-btn]');
+  const csrfToken = card.dataset.csrf;
+  const guessUrl = card.dataset.hiloGuessUrl;
+  let busy = false;
+
+  const syncBal = updateCasinoBalance;
+
+  const render = data => {
+    cardsEl.innerHTML = (data.cards || []).map((c, i, arr) =>
+      `<span class="playing-card ${c.red ? 'red' : ''}${i === arr.length - 1 ? ' hilo-cur' : ''}">${escapeHtml(c.rank)}<small>${escapeHtml(c.suit)}</small></span>`
+    ).join('');
+    if (metaEl) metaEl.textContent = `Bet Ⓜ${fmt(data.bet)} · ${data.mult.toFixed(2)}×`;
+    if (resultEl) { resultEl.className = `slot-result ${data.tone}`; resultEl.textContent = data.message; }
+    if (playEl) playEl.hidden = !!data.done;
+    if (startForm) startForm.hidden = !data.done;
+    if (optsEl) {
+      optsEl.innerHTML = (data.options || []).map(o => {
+        const cls = o.key === 'high' ? 'btn-buy' : (o.key === 'low' ? 'btn-sell' : 'btn-gold');
+        return `<button type="button" class="btn ${cls}" data-hilo-choice="${o.key}">${escapeHtml(o.label)} (${o.step_mult.toFixed(2)}×)</button>`;
+      }).join('');
+    }
+    if (cashBtn) {
+      cashBtn.disabled = !data.can_cashout;
+      cashBtn.textContent = data.can_cashout
+        ? `Cash out Ⓜ${fmt(data.cashout_value)} (${data.mult.toFixed(2)}×)`
+        : 'Win 1 guess to cash out';
+    }
+    syncBal(data.balance_from, data.balance, data.slots_cash);
+  };
+
+  if (startForm) {
+    startForm.addEventListener('submit', async e => {
+      e.preventDefault();
+      if (busy) return;
+      busy = true;
+      try {
+        const res = await (await fetch(startForm.action, {
+          method: 'POST', body: new FormData(startForm), headers: { 'X-Requested-With': 'fetch' },
+        })).json();
+        if (!res || !res.ok) { resultEl.className = 'slot-result down'; resultEl.textContent = (res && res.error) || 'Could not start Hi-Lo.'; }
+        else render(res);
+      } catch (_) { startForm.submit(); }
+      finally { busy = false; }
+    });
+  }
+
+  if (optsEl) {
+    optsEl.addEventListener('click', async e => {
+      const btn = e.target.closest('[data-hilo-choice]');
+      if (!btn || busy) return;
+      busy = true;
+      const fd = new FormData();
+      fd.append('csrf_token', csrfToken);
+      fd.append('choice', btn.dataset.hiloChoice);
+      try {
+        const res = await (await fetch(guessUrl, {
+          method: 'POST', body: fd, headers: { 'X-Requested-With': 'fetch' },
+        })).json();
+        if (!res || !res.ok) { resultEl.className = 'slot-result down'; resultEl.textContent = (res && res.error) || 'Could not play guess.'; }
+        else render(res);
+      } catch (_) { window.location.reload(); }
+      finally { busy = false; }
+    });
+  }
+
+  if (cashForm) {
+    cashForm.addEventListener('submit', async e => {
+      e.preventDefault();
+      if (busy) return;
+      busy = true;
+      try {
+        const res = await (await fetch(cashForm.action, {
+          method: 'POST', body: new FormData(cashForm), headers: { 'X-Requested-With': 'fetch' },
+        })).json();
+        if (!res || !res.ok) { resultEl.className = 'slot-result down'; resultEl.textContent = (res && res.error) || 'Could not cash out.'; }
+        else render(res);
+      } catch (_) { cashForm.submit(); }
+      finally { busy = false; }
+    });
+  }
+})();
+
+
+// Casino: Tower (Doors) interactive controller.
+(function setupTower() {
+  const card = document.getElementById('tower');
+  if (!card) return;
+  const board = card.querySelector('[data-tower-board]');
+  const resultEl = card.querySelector('[data-tower-result]');
+  const metaEl = card.querySelector('[data-tower-meta]');
+  const startForm = card.querySelector('[data-tower-start-form]');
+  const cashWrap = card.querySelector('[data-tower-cashout-wrap]');
+  const cashForm = card.querySelector('[data-tower-cashout-form]');
+  const cashBtn = card.querySelector('[data-tower-cashout-btn]');
+  const csrfToken = card.dataset.csrf;
+  const pickUrl = card.dataset.towerPickUrl;
+  let busy = false;
+
+  const syncBal = updateCasinoBalance;
+
+  const render = data => {
+    board.dataset.active = data.done ? '0' : '1';
+    board.querySelectorAll('[data-tower-row]').forEach(rowEl => {
+      const r = parseInt(rowEl.dataset.towerRow, 10);
+      const isCur = !data.done && data.row === r;
+      rowEl.classList.toggle('current', isCur);
+      rowEl.classList.toggle('cleared', data.row > r);
+      const picked = r < (data.picks || []).length ? data.picks[r] : null;
+      const bombs = new Set((data.done && data.rows && data.rows[r]) || []);
+      rowEl.querySelectorAll('[data-tower-door]').forEach(btn => {
+        const d = parseInt(btn.dataset.towerDoor, 10);
+        const isHit = data.done && data.hit && data.hit[0] === r && data.hit[1] === d;
+        const isBomb = bombs.has(d);
+        const isSafe = picked === d && !isHit;
+        btn.className = 'tower-door';
+        if (isHit) { btn.classList.add('boom'); btn.textContent = '💥'; }
+        else if (isBomb) { btn.classList.add('bomb'); btn.textContent = '💣'; }
+        else if (isSafe) { btn.classList.add('safe'); btn.textContent = '🚪✓'; }
+        else { btn.textContent = '🚪'; }
+        btn.disabled = !isCur;
+      });
+    });
+    if (metaEl) metaEl.textContent = `Bet Ⓜ${fmt(data.bet)} · ${data.mode[0].toUpperCase() + data.mode.slice(1)}`;
+    if (resultEl) { resultEl.className = `slot-result ${data.tone}`; resultEl.textContent = data.message; }
+    if (cashWrap) cashWrap.hidden = !!data.done;
+    if (startForm) startForm.hidden = !data.done;
+    if (cashBtn) {
+      cashBtn.disabled = !data.can_cashout;
+      cashBtn.textContent = data.can_cashout
+        ? `Cash out Ⓜ${fmt(data.cashout_value)} (${data.mult}×)`
+        : 'Clear row 1 to cash out';
+    }
+    syncBal(data.balance_from, data.balance, data.slots_cash);
+  };
+
+  if (startForm) {
+    startForm.addEventListener('submit', async e => {
+      e.preventDefault();
+      if (busy) return;
+      busy = true;
+      try {
+        const res = await (await fetch(startForm.action, {
+          method: 'POST', body: new FormData(startForm), headers: { 'X-Requested-With': 'fetch' },
+        })).json();
+        if (!res || !res.ok) { resultEl.className = 'slot-result down'; resultEl.textContent = (res && res.error) || 'Could not start Tower.'; }
+        else render(res);
+      } catch (_) { startForm.submit(); }
+      finally { busy = false; }
+    });
+  }
+
+  if (board) {
+    board.addEventListener('click', async e => {
+      const btn = e.target.closest('[data-tower-door]');
+      if (!btn || btn.disabled || busy || board.dataset.active !== '1') return;
+      busy = true;
+      const fd = new FormData();
+      fd.append('csrf_token', csrfToken);
+      fd.append('door', btn.dataset.towerDoor);
+      try {
+        const res = await (await fetch(pickUrl, {
+          method: 'POST', body: fd, headers: { 'X-Requested-With': 'fetch' },
+        })).json();
+        if (!res || !res.ok) { resultEl.className = 'slot-result down'; resultEl.textContent = (res && res.error) || 'Could not pick door.'; }
+        else render(res);
+      } catch (_) { window.location.reload(); }
+      finally { busy = false; }
+    });
+  }
+
+  if (cashForm) {
+    cashForm.addEventListener('submit', async e => {
+      e.preventDefault();
+      if (busy) return;
+      busy = true;
+      try {
+        const res = await (await fetch(cashForm.action, {
+          method: 'POST', body: new FormData(cashForm), headers: { 'X-Requested-With': 'fetch' },
+        })).json();
+        if (!res || !res.ok) { resultEl.className = 'slot-result down'; resultEl.textContent = (res && res.error) || 'Could not cash out.'; }
+        else render(res);
+      } catch (_) { cashForm.submit(); }
+      finally { busy = false; }
+    });
+  }
+})();

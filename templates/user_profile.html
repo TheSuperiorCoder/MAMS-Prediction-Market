@@ -1,0 +1,106 @@
+{% extends "base.html" %}
+{% from "_ui.html" import avatar_icon %}
+{% block title %}{{ target.username }} · MAMS Prediction Market{% endblock %}
+{% block content %}
+<nav class="crumbs" aria-label="Breadcrumb">
+  <a href="{{ url_for('leaderboard') }}">Leaderboard</a><span class="sep">›</span>
+  <span>{{ target.username }}</span>
+</nav>
+
+<div class="card profile-hero">
+  <div class="profile-hero-main">
+    <span class="avatar xl" aria-hidden="true">{{ avatar_icon(avatar_key, target.username) }}</span>
+    <div>
+      <h1 class="profile-hero-name">
+        <span class="{{ name_color }}">{{ target.username }}</span>
+        {% if target.is_admin %}<span class="tag pill">admin</span>{% endif %}
+        {% if title_label %}<span class="title-pill tc-{{ title_color }}" title="{{ title_req }}">{{ title_label }}</span>{% endif %}
+      </h1>
+      <p class="muted small" style="margin: 2px 0 0;">
+        {% if rank %}Rank <b>#{{ rank }}</b> of {{ total_players }} · {% endif %}
+        Joined {{ target.created_at|when }} · {{ unlocked_count }} achievement{{ '' if unlocked_count == 1 else 's' }} unlocked
+      </p>
+    </div>
+  </div>
+  {% if is_me %}
+    <a class="btn btn-small btn-ghost" href="{{ url_for('account_email') }}#appearance">Customize profile →</a>
+  {% endif %}
+</div>
+
+<div class="kpis">
+  <div class="kpi hero-kpi"><span>Net worth</span><strong>Ⓜ{{ worth|money }}</strong></div>
+  <div class="kpi"><span>Cash</span><strong>Ⓜ{{ target.balance|money }}</strong></div>
+  <div class="kpi"><span>In open bets</span><strong>Ⓜ{{ invested|money }}</strong></div>
+  <div class="kpi"><span>Credit score</span><strong>{% if target.credit is not none %}<a href="{{ url_for('user_credit', username=target.username) }}">{{ target.credit }}</a>{% else %}—{% endif %}</strong></div>
+</div>
+
+<div class="card">
+  <div class="card-head">
+    <h2>Net worth history</h2>
+    <span class="muted small">Balance over time → current net worth</span>
+  </div>
+  <div class="chart-wrap">
+    {% if history %}
+    <div class="chart-top">
+      <div class="range" role="group" aria-label="Chart range">
+        <button type="button" data-range="86400000">1D</button>
+        <button type="button" data-range="604800000">1W</button>
+        <button type="button" data-range="0" class="active">All</button>
+      </div>
+    </div>
+    <div id="worth-chart" class="chart"></div>
+    {% else %}
+    <div class="chart-empty">No balance history yet.</div>
+    {% endif %}
+  </div>
+</div>
+
+<div class="profile-stats-grid">
+  <div class="card">
+    <h2>Markets</h2>
+    <div class="stat-list">
+      <div><span class="muted">Trades placed</span><b>{{ trade_stats.n_trades }}</b></div>
+      <div><span class="muted">Markets traded</span><b>{{ trade_stats.n_mkts }}</b></div>
+      <div><span class="muted">Markets won</span><b>{{ won_mkts }}</b></div>
+      <div><span class="muted">Trading volume</span><b>Ⓜ{{ trade_stats.vol|money }}</b></div>
+    </div>
+  </div>
+  <div class="card">
+    <h2>Casino &amp; Lottery</h2>
+    <div class="stat-list">
+      <div><span class="muted">Casino games</span><b>{{ casino_stats.n }}</b></div>
+      <div><span class="muted">Biggest casino win</span><b>Ⓜ{{ casino_stats.best_win|money }}</b></div>
+      <div><span class="muted">Lottery tickets</span><b>{{ lotto_stats.n }}</b></div>
+      <div><span class="muted">Lottery winnings</span><b>Ⓜ{{ lotto_stats.paid|money }}</b></div>
+    </div>
+  </div>
+</div>
+
+{% if open_pos %}
+<div class="card">
+  <h2>Open positions <span class="muted small">{{ open_pos|length }}</span></h2>
+  <div class="table-scroll">
+  <table class="table stack-mobile">
+    <thead><tr><th>Market</th><th>Pick</th><th class="num">Size</th><th class="num">Stake / Cost</th></tr></thead>
+    <tbody>
+    {% for p in open_pos %}
+      <tr>
+        <td data-label="Market"><a href="{{ url_for('market', mid=p.market_id) }}">{{ p.question }}</a></td>
+        <td data-label="Pick"><strong>{{ p.pick }}</strong></td>
+        <td class="num" data-label="Size">{{ p.detail }}</td>
+        <td class="num" data-label="Stake / Cost">Ⓜ{{ p.cost|money }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</div>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+<script nonce="{{ csp_nonce() }}">
+  drawChart(document.getElementById('worth-chart'), {{ history|tojson }}, ['Net worth'],
+            null, 1, {{ SCHOOL_TZ|tojson }}, ['var(--yes)'], {'unit': '', 'prefix': 'Ⓜ', 'money': true});
+</script>
+{% endblock %}
