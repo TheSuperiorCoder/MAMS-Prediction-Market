@@ -5,7 +5,7 @@
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
     <div class="field">
       {% if slots %}
-      <span>Bet <em class="muted">(up to your Ⓜ<span data-slots-cash>{{ slots_cash|money }}</span> own cash, excl. loans)</em></span>
+      <span>Bet <em class="muted">(up to your Ⓜ<span data-slots-cash>{{ slots_cash|money }}</span> cash)</em></span>
       {% else %}
       <span>Bet <em class="muted">(up to your Ⓜ<span data-own-cash>{{ own_cash|money }}</span>)</em></span>
       {% endif %}
@@ -22,7 +22,7 @@
 <div class="page-head">
   <div>
     <h1>Casino</h1>
-    <p class="muted">Slots, blackjack, plinko, mines, hi-lo, and tower for {{ CURRENCY }}. All games pay back around 90% over time; net house
+    <p class="muted">Slots, blackjack, plinko, mines, hi-lo, and tower for {{ CURRENCY }}. Over time slots pay back about 96%, blackjack about 99% and the other games about 90%; net house
       profit goes into the <a href="{{ url_for('lottery') }}">weekly lottery pot</a>.</p>
   </div>
   <a class="btn btn-small btn-ghost" href="{{ url_for('balance_history') }}">Balance history →</a>
@@ -64,7 +64,7 @@
         <tr><td>Any two {{ cherry_emoji }}</td><td class="num">{{ two_cherries }}×</td></tr>
         <tr><td>{{ cherry_emoji }} on the first reel</td><td class="num">Bet back</td></tr>
       </table>
-      <p class="muted small">Payouts include your bet. Over time the machine pays back about 90% of what's bet.</p>
+      <p class="muted small">Payouts include your bet. Over time the machine pays back about 96% of what's bet.</p>
     </details>
   </div>
 
@@ -120,7 +120,7 @@
       <summary>Rules</summary>
       <ul class="muted small">
         <li>Get closer to 21 than the dealer without going over. Face cards are 10, aces are 1 or 11.</li>
-        <li>Blackjack (an ace and a 10-value card) pays 2.2× (6 to 5). Other wins pay 1.8× (4 to 5), and ties give your bet back (~90% overall payback).</li>
+        <li>Blackjack (an ace and a 10-value card) pays 2.5× (3 to 2). Other wins pay 2× (even money), and ties give your bet back (about 99% payback with good play).</li>
         <li>The dealer draws until reaching 17 or more, and checks for blackjack before you play.</li>
         <li>You can double your bet on your first two cards to get exactly one more card. No splitting or insurance.</li>
         <li>Six decks, shuffled fresh for every hand. A hand you leave unfinished waits for you and counts at its bet on the leaderboard.</li>
@@ -144,7 +144,7 @@
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <div class="row">
           <div class="field">
-            <span>Bet <em class="muted">(Ⓜ<span data-slots-cash>{{ slots_cash|money }}</span> own cash)</em></span>
+            <span>Bet <em class="muted">(Ⓜ<span data-slots-cash>{{ slots_cash|money }}</span> cash)</em></span>
             <div class="amount-box">
               <span class="prefix" aria-hidden="true">Ⓜ</span>
               <input type="number" name="bet" min="0.01" step="0.01" value="{{ '%g'|format(last_bets.plinko) }}"
@@ -202,7 +202,7 @@
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <div class="row">
           <div class="field">
-            <span>Bet <em class="muted">(Ⓜ<span data-slots-cash>{{ slots_cash|money }}</span> own cash)</em></span>
+            <span>Bet <em class="muted">(Ⓜ<span data-slots-cash>{{ slots_cash|money }}</span> cash)</em></span>
             <div class="amount-box">
               <span class="prefix" aria-hidden="true">Ⓜ</span>
               <input type="number" name="bet" min="0.01" step="0.01" value="{{ '%g'|format(last_bets.mines) }}"
@@ -265,7 +265,7 @@
       <form method="post" action="{{ url_for('casino_hilo_start') }}" class="stack casino-bet" data-hilo-start-form {{ 'hidden' if hilo and not hilo.done }}>
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <div class="field">
-          <span>Bet <em class="muted">(Ⓜ<span data-slots-cash>{{ slots_cash|money }}</span> own cash)</em></span>
+          <span>Bet <em class="muted">(Ⓜ<span data-slots-cash>{{ slots_cash|money }}</span> cash)</em></span>
           <div class="amount-box">
             <span class="prefix" aria-hidden="true">Ⓜ</span>
             <input type="number" name="bet" min="0.01" step="0.01" value="{{ '%g'|format(last_bets.hilo) }}"
@@ -324,7 +324,7 @@
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <div class="row">
           <div class="field">
-            <span>Bet <em class="muted">(Ⓜ<span data-slots-cash>{{ slots_cash|money }}</span> own cash)</em></span>
+            <span>Bet <em class="muted">(Ⓜ<span data-slots-cash>{{ slots_cash|money }}</span> cash)</em></span>
             <div class="amount-box">
               <span class="prefix" aria-hidden="true">Ⓜ</span>
               <input type="number" name="bet" min="0.01" step="0.01" value="{{ '%g'|format(last_bets.tower) }}"

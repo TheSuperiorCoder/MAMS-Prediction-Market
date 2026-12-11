@@ -6305,18 +6305,14 @@ def lottery_sell_bulk():
 # 'open' row in casino_games and its bet counts in net worth.
 
 def unborrowed_cash(db, user_id):
-    """(available_own_cash, active_loans_owed) for `user_id`."""
+    """(cash the player can bet at the casino, 0). Borrowed money is allowed at the casino (an overdue loan still
+    blocks betting, in _casino_check_bet), so that's the whole balance."""
     cash = db.execute("SELECT balance FROM users WHERE id = ?", (user_id,)).fetchone()["balance"]
-    owed = db.execute(
-        "SELECT COALESCE(SUM(owed), 0) FROM loans WHERE borrower_id = ? AND status = 'active'",
-        (user_id,),
-    ).fetchone()[0]
-    return max(0.0, cents(cash - owed)), cents(owed)
+    return max(0.0, cents(cash)), 0.0
 
 
 def _casino_check_bet(db, user_id, bet, extra=False, allow_loans=True):
     """Validate a casino bet against the player's balance (inside the caller's transaction).
-    When `allow_loans=False` (used by slots), borrowed money from active loans cannot be wagered.
     Returns the bet in cents. `extra` is for doubling down."""
     if not isinstance(bet, (int, float)) or not math.isfinite(bet):
         raise TradeError("Enter an amount to bet.")

@@ -73,7 +73,7 @@ def test_slots_pay_back_less_than_is_bet():
         m = casino.slot_multiplier(reels)
         ev += p * m
         hit += p if m else 0
-    assert 0.85 < ev < 0.95  # clean round multipliers, ~89% payback
+    assert 0.9 < ev < 0.97   # the house keeps a small edge
     assert 0.3 < hit < 0.45  # but something wins fairly often
 
 
@@ -82,10 +82,10 @@ def test_slot_spin_moves_the_right_money(env, monkeypatch):
     db = appmod.connect()
     monkeypatch.setattr(casino, "spin_reels", lambda: ["seven", "seven", "seven"])
     row = appmod.play_slots(db, uid, 10)
-    assert row["payout"] == 2500.0 and balance(db, uid) == 3490.0
+    assert row["payout"] == 1500.0 and balance(db, uid) == 2490.0
     monkeypatch.setattr(casino, "spin_reels", lambda: ["lemon", "bell", "star"])
     appmod.play_slots(db, uid, 10)
-    assert balance(db, uid) == 3480.0
+    assert balance(db, uid) == 2480.0
     kinds = [r["kind"] for r in db.execute("SELECT kind FROM activity WHERE user_id = ?", (uid,))]
     assert kinds == ["casino"] * 3  # bet + win, then bet
     db.close()
@@ -101,18 +101,22 @@ def test_bet_limits(env, bet):
     db.close()
 
 
-def test_slots_cannot_use_borrowed_money(env):
+def test_borrowed_money_can_be_gambled(env, monkeypatch):
     lender, uid = make_user("lender"), make_user("alice", balance=50.0)
     db = appmod.connect()
     db.execute("INSERT INTO loans (lender_id, borrower_id, principal, rate, days, owed, status, created_at) "
                "VALUES (?, ?, 40, 5, 7, 40, 'active', ?)", (lender, uid, appmod.now_str()))
     db.commit()
-    # Ⓜ40 of the Ⓜ50 is borrowed, so only Ⓜ10 of own cash can be wagered on slots
-    with pytest.raises(appmod.TradeError, match="borrowed money"):
-        appmod.play_slots(db, uid, 50)
-    appmod.play_slots(db, uid, 10)  # own unborrowed cash works
-    with pytest.raises(appmod.TradeError, match="borrowed money|need"):
+    monkeypatch.setattr(casino, "spin_reels", lambda: ["lemon", "bell", "star"])
+    appmod.play_slots(db, uid, 50)  # Ⓜ40 of the Ⓜ50 is borrowed
+    with pytest.raises(appmod.TradeError, match="need"):
         appmod.play_slots(db, uid, 1000)
+    db.execute("UPDATE users SET balance = 100 WHERE id = ?", (uid,))
+    db.commit()
+    for start in (lambda: appmod.start_mines(db, uid, 100.0, 5), lambda: appmod.start_hilo(db, uid, 100.0)):
+        start()  # every game takes borrowed money
+        db.execute("UPDATE users SET balance = 100 WHERE id = ?", (uid,))
+        db.commit()
     db.close()
 
 
@@ -123,8 +127,8 @@ def test_blackjack_pays_three_to_two(env, monkeypatch):
     rig(monkeypatch, "A♠", "9♥", "K♦", "7♣")
     db = appmod.connect()
     row = appmod.start_blackjack(db, uid, 100)
-    assert row["status"] == "done" and row["result"] == "blackjack" and row["payout"] == 220.0
-    assert balance(db, uid) == 1120.0
+    assert row["status"] == "done" and row["result"] == "blackjack" and row["payout"] == 250.0
+    assert balance(db, uid) == 1150.0
     db.close()
 
 
@@ -148,7 +152,7 @@ def test_hit_stand_and_dealer_draws_to_17(env, monkeypatch):
     row = appmod.blackjack_action(db, uid, "stand")
     state = json.loads(row["state"])
     assert state["dealer"] == ["10♥", "6♣", "2♥"]
-    assert row["result"] == "win" and balance(db, uid) == 1040.0
+    assert row["result"] == "win" and balance(db, uid) == 1050.0
     db.close()
 
 
@@ -169,8 +173,8 @@ def test_double_down(env, monkeypatch):
     db = appmod.connect()
     appmod.start_blackjack(db, uid, 100)
     row = appmod.blackjack_action(db, uid, "double")
-    assert row["bet"] == 200.0 and row["result"] == "win" and row["payout"] == 360.0
-    assert balance(db, uid) == 1160.0
+    assert row["bet"] == 200.0 and row["result"] == "win" and row["payout"] == 400.0
+    assert balance(db, uid) == 1200.0
     with pytest.raises(appmod.TradeError):
         appmod.blackjack_action(db, uid, "hit")  # the hand is over
     db.close()
@@ -249,10 +253,10 @@ def test_casino_losses_go_into_the_lottery_pot(env, monkeypatch):
     monkeypatch.setattr(casino, "spin_reels", lambda: ["cherry", "bell", "star"])
     appmod.play_slots(db, uid, 10)                       # bet back: net still +10
     monkeypatch.setattr(casino, "spin_reels", lambda: ["cherry", "cherry", "cherry"])
-    appmod.play_slots(db, uid, 10)                       # player wins 30 (house -20 -> net -10, pot stays +10)
+    appmod.play_slots(db, uid, 10)                       # player wins 40 (house -30 -> net -20, pot stays +10)
     rig(monkeypatch, "10♠", "10♥", "6♦", "9♣")
-    appmod.start_blackjack(db, uid, 25)
-    appmod.blackjack_action(db, uid, "stand")            # 16 vs 19: house +25 (net +15 -> pot +5 more = +15 total)
+    appmod.start_blackjack(db, uid, 35)
+    appmod.blackjack_action(db, uid, "stand")            # 16 vs 19: house +35 (net +15 -> pot +5 more = +15 total)
     assert pot()["pot"] == start + 15 and pot()["casino_inflows"] == 15
     db.close()
 
@@ -262,9 +266,9 @@ def test_no_bet_size_limit(env, monkeypatch):
     db = appmod.connect()
     monkeypatch.setattr(casino, "spin_reels", lambda: ["lemon", "lemon", "lemon"])
     appmod.play_slots(db, uid, 5000)            # the whole balance
-    assert balance(db, uid) == 25000.0
+    assert balance(db, uid) == 40000.0
     appmod.play_slots(db, uid, 0.01)            # and a single cent
-    assert balance(db, uid) == 25000.04
+    assert balance(db, uid) == 40000.07
     db.close()
 
 
@@ -289,9 +293,9 @@ def test_in_page_spin_returns_json(env, monkeypatch):
     monkeypatch.setattr(casino, "spin_reels", lambda: ["bell", "bell", "bell"])
     hdr = {"X-Requested-With": "fetch"}
     res = env.post("/casino/slots", data={"csrf_token": csrf(page), "bet": "10"}, headers=hdr).get_json()
-    assert res["ok"] and res["payout"] == 100.0 and res["balance_from"] == 1000.0 and res["balance"] == 1090.0
+    assert res["ok"] and res["payout"] == 150.0 and res["balance_from"] == 1000.0 and res["balance"] == 1140.0
     assert [strip[-2] for strip in res["strips"]] == ["🔔"] * 3  # each reel stops on the result
-    assert "Won Ⓜ100.00" in res["message"]
+    assert "Won Ⓜ150.00" in res["message"]
     res = env.post("/casino/slots", data={"csrf_token": csrf(page), "bet": "5000"}, headers=hdr).get_json()
     assert not res["ok"] and "need" in res["error"]
     assert "Won" not in env.get("/casino").get_data(as_text=True)  # nothing left over to replay on the next load
@@ -358,16 +362,16 @@ def test_big_win_banner_over_10x_and_expiry(env, monkeypatch):
     bob = make_user("bob")
     db = appmod.connect()
 
-    # Exactly 10x does NOT trigger the >10x banner
-    monkeypatch.setattr(casino, "spin_reels", lambda: ["bell", "bell", "bell"])
+    # 8x does NOT trigger the >10x banner
+    monkeypatch.setattr(casino, "spin_reels", lambda: ["lemon", "lemon", "lemon"])
     appmod.play_slots(db, alice, 10)
     assert "big-win-banner" not in env.get("/").get_data(as_text=True)
 
-    # 25x (star) DOES trigger the banner sitewide
+    # 30x (star) DOES trigger the banner sitewide
     monkeypatch.setattr(casino, "spin_reels", lambda: ["star", "star", "star"])
     appmod.play_slots(db, alice, 10)
     html1 = env.get("/").get_data(as_text=True)
-    assert "big-win-banner" in html1 and "alice" in html1 and "25×" in html1
+    assert "big-win-banner" in html1 and "alice" in html1 and "30×" in html1
 
     # Another >10x win (30x Plinko by bob) replaces it
     monkeypatch.setattr(casino, "drop_plinko", lambda risk="medium": ([0] * 8, 0, 30))
@@ -458,3 +462,16 @@ def test_tower_climb_cashout_and_secret_unlocks(env, monkeypatch):
     assert "secret_tower_top" in got
     db.close()
     assert "Tower Climber" in env.get("/profile").get_data(as_text=True)
+
+
+def test_one_open_game_of_each_kind_at_once(env):
+    uid = make_user("alice")
+    db = appmod.connect()
+    appmod.start_mines(db, uid, 10.0, 5)
+    appmod.start_hilo(db, uid, 10.0)        # a Mines board being open doesn't block other games
+    appmod.start_tower(db, uid, 10.0)
+    assert appmod.net_worths(db)[uid] == 1000.0  # open games count at their bets
+    appmod.start_blackjack(db, uid, 10.0)
+    with pytest.raises(appmod.TradeError):
+        appmod.start_mines(db, uid, 10.0, 5)  # but only one board of the same game
+    db.close()

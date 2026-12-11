@@ -11,16 +11,16 @@ _rng = secrets.SystemRandom()
 # ---------------------------------------------------------------- slots
 # Three independent reels. Each symbol's weight is how many of the reel's 21 stops show it.
 SLOT_SYMBOLS = {  # key: (emoji, weight, pays for three in a row, as a multiple of the bet)
-    "cherry": ("🍒", 6, 3),
-    "lemon": ("🍋", 5, 5),
-    "bell": ("🔔", 4, 10),
-    "star": ("⭐", 3, 25),
-    "diamond": ("💎", 2, 100),
-    "seven": ("7️⃣", 1, 250),
+    "cherry": ("🍒", 6, 4),
+    "lemon": ("🍋", 5, 8),
+    "bell": ("🔔", 4, 15),
+    "star": ("⭐", 3, 30),
+    "diamond": ("💎", 2, 60),
+    "seven": ("7️⃣", 1, 150),
 }
 SLOT_TWO_CHERRIES = 2   # any two cherries (not three)
 SLOT_FIRST_CHERRY = 1   # a single cherry on the first reel gives the bet back
-# With these numbers the machine pays back about 88.9% of what's bet over time and something wins on about 37% of
+# With these numbers the machine pays back about 95.6% of what's bet over time and something wins on about 37% of
 # spins (tests/test_casino.py works it out exactly).
 _SLOT_KEYS = list(SLOT_SYMBOLS)
 _SLOT_WEIGHTS = [SLOT_SYMBOLS[k][1] for k in _SLOT_KEYS]
@@ -110,11 +110,11 @@ def dealer_play(state):
 
 def settle(state):
     """Outcome of a finished hand and what it pays back, as a multiple of the total amount bet (bet, or 2x if doubled):
-    ('blackjack', 2.2), ('win', 1.8), ('push', 1) or ('lose', 0) — ~90% overall payback with standard 6-deck odds."""
+    ('blackjack', 2.5), ('win', 2), ('push', 1) or ('lose', 0): standard 3:2 blackjack, about 99% payback."""
     p, d = state["player"], state["dealer"]
     pv, dv = hand_value(p)[0], hand_value(d)[0]
     if is_blackjack(p) and not is_blackjack(d):
-        return "blackjack", 2.2
+        return "blackjack", 2.5
     if is_blackjack(d) and not is_blackjack(p):
         return "lose", 0
     if is_blackjack(p) and is_blackjack(d):
@@ -122,7 +122,7 @@ def settle(state):
     if pv > 21:
         return "lose", 0
     if dv > 21 or pv > dv:
-        return "win", 1.8
+        return "win", 2
     if pv == dv:
         return "push", 1
     return "lose", 0

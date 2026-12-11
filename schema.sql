@@ -452,7 +452,9 @@ CREATE TABLE IF NOT EXISTS casino_games (
     finished_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_casino_games_user ON casino_games(user_id, id);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_casino_one_open_hand ON casino_games(user_id) WHERE status = 'open';
+-- one unfinished game per player per game (a Mines board and a blackjack hand can both be open)
+DROP INDEX IF EXISTS idx_casino_one_open_hand;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_casino_one_open_game ON casino_games(user_id, game) WHERE status = 'open';
 
 -- Per-user starred markets (pinned to the top of the user's Markets page).
 CREATE TABLE IF NOT EXISTS market_stars (
