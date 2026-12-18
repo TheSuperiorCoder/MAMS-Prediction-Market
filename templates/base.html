@@ -156,7 +156,7 @@
       <div>
         <a class="brand" href="{{ url_for('index') }}"><span class="logo" aria-hidden="true">{% with logo_id='foot' %}{% include '_logo.html' %}{% endwith %}</span><span class="brand-text"><b>MAMS Prediction Market</b></span></a>
         <p>Trade on what happens next at Mass Academy.</p>
-        {% if RUNNING_COMMIT %}<p class="muted small build-stamp">Version {{ RUNNING_COMMIT }}</p>{% endif %}
+        <p class="muted small build-stamp">Version {{ RUNNING_COMMIT or ('build ' ~ ASSET_VERSION) }}</p>
       </div>
       <div>
         <h4>Markets</h4>

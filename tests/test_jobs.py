@@ -312,3 +312,11 @@ def test_job_badge_in_the_top_bar_and_on_profile_and_portfolio(env):
     assert "Employment" in env.get("/portfolio").get_data(as_text=True)
     prof = env.get("/u/worker").get_data(as_text=True)
     assert 'class="profile-job"' in prof and "Earned from jobs" in prof
+
+
+def test_version_page_and_footer_stamp(env):
+    r = env.get("/version")
+    assert r.status_code == 200
+    info = r.get_json()
+    assert info["assets"] == appmod.ASSET_VERSION and "code_folder" not in info
+    assert "Version " in env.get("/how-it-works").get_data(as_text=True)

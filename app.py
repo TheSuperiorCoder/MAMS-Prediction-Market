@@ -3500,7 +3500,7 @@ def load_user_and_check_csrf():
             abort(400, "Your form expired. Go back, reload the page and try again.")
 
 
-EMAIL_EXEMPT = {"account_email", "logout", "static", "how_it_works", "manifest", "service_worker", "offline"}
+EMAIL_EXEMPT = {"account_email", "logout", "static", "how_it_works", "version_info", "manifest", "service_worker", "offline"}
 # files the browser fetches on its own (app install, offline support): no per-request bookkeeping needed
 PWA_ENDPOINTS = {"static", "manifest", "service_worker", "offline"}
 # fast interactive API/toggle endpoints that don't need periodic settlement scans
@@ -3935,7 +3935,7 @@ def inject_globals():
             "pending_proposals": pending,
             "stale_code": stale_code_notice() if g.user and g.user["is_admin"] else None,
             "my_job": current_job(get_db(), g.user["id"]) if g.user else None,
-            "RUNNING_COMMIT": RUNNING_COMMIT,
+            "RUNNING_COMMIT": RUNNING_COMMIT, "ASSET_VERSION": ASSET_VERSION,
             "promo": promo, "BLACK_FRIDAY_BONUS": BLACK_FRIDAY_BONUS, "PROMO_MIN_BET": PROMO_MIN_BET,
             "loan_alerts": loan_alerts,
             "SCHOOL_TZ": os.environ.get("TZ", "America/New_York"),
@@ -4148,6 +4148,7 @@ def git_commit():
 # The commit this process started on. After a `git pull` the files on disk move ahead, but the running web app keeps
 # the old code until it's reloaded; admins get a banner saying so (stale_code_notice).
 RUNNING_COMMIT = git_commit()
+STARTED_AT = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 _disk_commit = {"at": 0.0, "value": RUNNING_COMMIT}
 
 
@@ -12244,6 +12245,16 @@ def error_page(e):
     elif e.code == 413:
         log_event("too_large", detail=f"{request.method} {request.path}")
     return render_template("error.html", error=e, reference=g.get("request_id")), e.code
+
+
+@app.get("/version")
+def version_info():
+    """What code this server is running, to check that a deploy took. Admins also see where it's running from."""
+    info = {"running_commit": RUNNING_COMMIT or None, "files_on_disk_commit": git_commit() or None,
+            "assets": ASSET_VERSION, "started_at": STARTED_AT}
+    if g.user and g.user["is_admin"]:
+        info["code_folder"] = BASE_DIR
+    return jsonify(info)
 
 
 def _preload_templates():
