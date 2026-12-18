@@ -1,0 +1,211 @@
+{% extends "base.html" %}
+{% from "_ui.html" import avatar_icon %}
+{% block title %}Jobs · MAMS Prediction Market{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Jobs &amp; Careers</h1>
+    <p class="muted">Replaces the daily bonus: work <b>1 shift per day</b> in any career — or take instant Welfare (Ⓜ{{ WELFARE_AMOUNT|int }}). Progress is saved per career; bombing a shift costs <b>−3 XP</b>.</p>
+  </div>
+</div>
+
+{% if active_shift %}
+<div class="card job-arena" id="job-arena"
+     data-career="{{ active_shift.career }}"
+     data-csrf="{{ csrf_token() }}"
+     data-action-url="{{ url_for('jobs_action') }}"
+     data-finish-url="{{ url_for('jobs_finish') }}"
+     data-blur-url="{{ url_for('jobs_tab_blur') }}"
+     data-remaining="{{ active_shift.remaining }}"
+     data-elapsed="{{ active_shift.elapsed }}"
+     data-duration="{{ active_shift.duration }}"
+     data-state='{{ active_shift.state|tojson }}'>
+  <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+    <div>
+      <span class="tag">Active Shift</span>
+      <h2 style="margin:4px 0 0;">{{ active_shift.meta.emoji }} {{ active_shift.meta.name }} · {{ active_shift.rank.title }}</h2>
+    </div>
+    <div style="display:flex;align-items:center;gap:12px;">
+      <div class="job-timer" id="job-timer">--:--</div>
+      <form method="post" action="{{ url_for('jobs_finish') }}" id="job-finish-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button class="btn btn-small btn-ghost" type="submit" id="job-end-btn">Clock out early</button>
+      </form>
+    </div>
+  </div>
+
+  {% if active_shift.career == 'quant' %}
+  <div style="margin-top:14px;" class="stack">
+    <div style="display:flex;gap:14px;flex-wrap:wrap;font-size:.9rem;">
+      <span>Score: <b class="up" id="q-score">{{ '%g'|format(active_shift.state.correct + 0.5 * active_shift.state.retry_correct|default(0)) }}</b></span>
+      <span>Missed: <b class="down" id="q-wrong">{{ active_shift.state.wrong }}</b></span>
+      <span>Streak: <b id="q-streak">{{ active_shift.state.streak }}</b></span>
+      <span>⚡ Fast (&lt;3s): <b class="up" id="q-fast">{{ active_shift.state.fast_solves|default(0) }}</b></span>
+      <span class="muted">Pass: {{ active_shift.rank.pass_quota }} · Fast-Track: {{ active_shift.rank.quota }} · Perfect ({{ active_shift.rank.max_q }}/{{ active_shift.rank.max_q }}): Ⓜ{{ active_shift.rank.pay|int }}</span>
+    </div>
+    <p class="muted small" style="margin:0;"><b>Pay &amp; XP:</b> Convex curve up to Ⓜ{{ active_shift.rank.normal_pay|int }} (+Ⓜ10/&lt;3s fast bonus), or <b>Ⓜ{{ active_shift.rank.pay|int }} max</b> for a flawless {{ active_shift.rank.max_q }}/{{ active_shift.rank.max_q }} (100% acc). 2nd attempt recovers +0.5 acc. <b>+2 XP</b> (≥90% &amp; {{ active_shift.rank.quota }}+) · <b>+1 XP</b> (≥75% &amp; {{ active_shift.rank.pass_quota }}+) · <b>0 XP</b> (55–74%) · <b>−3 XP Fired</b> (&lt;55% or &lt;4, Ⓜ25).</p>
+    <div class="quant-prompt" id="q-prompt">{{ active_shift.state.current.prompt }}</div>
+    <form id="q-form" class="row" autocomplete="off">
+      <input type="text" id="q-input" inputmode="decimal" placeholder="Type answer & press Enter…" autofocus required style="flex:1;font-size:1.1rem;">
+      <button class="btn" type="submit">Submit</button>
+      <button class="btn btn-ghost" type="button" id="q-skip" {% if active_shift.state.attempt|default(1) != 2 %}hidden{% endif %}>Skip</button>
+    </form>
+    <div class="muted small" id="q-feedback">{{ active_shift.state.current.hint }}</div>
+  </div>
+
+  {% elif active_shift.career == 'doctor' %}
+  <div style="margin-top:14px;">
+    <div style="display:flex;gap:16px;flex-wrap:wrap;font-size:.9rem;margin-bottom:8px;">
+      <span>Stabilized: <b class="up" id="er-saved">{{ active_shift.state.saved }}</b> / {{ active_shift.state.patients|length }}</span>
+      <span>Code Blues: <b class="down" id="er-cb">{{ active_shift.state.code_blues }}</b> <span class="muted">(2+ = Malpractice −3 XP)</span></span>
+      <span class="muted">Shift Salary: Ⓜ{{ active_shift.rank.pay|int }}</span>
+    </div>
+    <p class="muted small" id="er-status">Triage <b>🔴 Critical</b> patients first — some trauma cases take 2 steps! <b>Pay &amp; XP:</b> 0 Code Blues = Ⓜ{{ active_shift.rank.pay|int }} &amp; <b>+1 XP</b> (+2 every 4th clean) · 1 Code Blue = Ⓜ{{ active_shift.rank.pay|int }} &amp; <b>0 XP</b> · 2+ Code Blues = Ⓜ0 &amp; <b>−3 XP</b>.</p>
+    <div class="er-grid" id="er-grid"></div>
+  </div>
+
+  {% elif active_shift.career == 'swe' %}
+  <div style="margin-top:14px;" class="stack">
+    <p class="muted small">Keep this tab open (or check back before each 2-minute window closes). Pings pop at <b>10, 22, 34, 46, and 58 min</b> and finish cleanly on the hour. Shift Salary: <b>Ⓜ{{ active_shift.rank.pay|int }}</b> (3–4/5 = +1 XP · 5/5 = +2 XP · 0–1/5 = PIP −3 XP).</p>
+    <div class="swe-pings" id="swe-pings"></div>
+    <div id="swe-wait-box" class="note">Waiting for next Slack ping… <b id="swe-next-in"></b></div>
+    <div id="swe-ping-box" hidden class="stack">
+      <div class="status status-approved" id="swe-ping-header">🔔 Incoming Slack Ping!</div>
+      <div class="swe-sentence" id="swe-sentence"></div>
+      <form id="swe-form" class="row" autocomplete="off">
+        <input type="text" id="swe-input" placeholder="Type the exact sentence above (paste disabled)…" style="flex:1;">
+        <button class="btn" type="submit">Send Slack</button>
+      </form>
+    </div>
+    <div class="muted small" id="swe-feedback"></div>
+  </div>
+  {% endif %}
+</div>
+{% elif today_shift %}
+<div class="card" style="border-color: color-mix(in srgb, var(--yes) 40%, var(--line));">
+  <h2>Today's shift complete</h2>
+  <p style="margin:6px 0 0;"><b>{{ today_shift.summary }}</b></p>
+  <p class="muted small" style="margin:4px 0 0;">You've used today's daily job / welfare slot. Come back tomorrow to clock in again!</p>
+</div>
+{% endif %}
+
+<div class="careers-grid">
+  {% for c in careers %}
+  <div class="card career-card">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+      <h2 style="margin:0;">{{ c.emoji }} {{ c.name }}</h2>
+      <span class="tag">{{ c.duration_label }}</span>
+    </div>
+    <p class="muted small" style="margin:0;">{{ c.tagline }}</p>
+    <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;">
+      <div><strong>Rank {{ c.cur_rank.rank }}/5 · {{ c.cur_rank.title }}</strong><div class="muted small">“{{ c.cur_rank.note }}”</div></div>
+      <div class="num"><b class="up">{% if c.key == 'quant' %}up to Ⓜ{{ c.cur_rank.pay|int }}{% else %}Ⓜ{{ c.cur_rank.pay|int }}{% endif %}</b><div class="muted small">/ shift</div></div>
+    </div>
+    <div class="small muted" style="padding:8px 10px;border-radius:var(--r-sm);background:var(--surface-2);border:1px solid var(--line);line-height:1.45;">
+      {% if c.key == 'quant' %}
+        <b>Pay:</b> Up to Ⓜ{{ c.cur_rank.normal_pay|int }} (+Ⓜ10/&lt;3s bonus), or <b>Ⓜ{{ c.cur_rank.pay|int }} max</b> for flawless {{ c.cur_rank.max_q }}/{{ c.cur_rank.max_q }} (100% acc). <b>XP:</b> <span class="up">+2</span> (≥90% &amp; {{ c.cur_rank.quota }}+) · <span class="up">+1</span> (≥75% &amp; {{ c.cur_rank.pass_quota }}+) · 0 (55–74%) · <span class="down">−3 Fired</span> (&lt;55% or &lt;4, Ⓜ25).
+      {% elif c.key == 'doctor' %}
+        <b>Pay:</b> Flat Ⓜ{{ c.cur_rank.pay|int }}/shift (+Ⓜ250 Attending, +Ⓜ500 Chief). <b>XP:</b> <span class="up">+1</span> (0 Code Blues, +2 every 4th clean) · 0 (1 CB) · <span class="down">−3 Malpractice</span> (2+ CB, Ⓜ0).
+      {% else %}
+        <b>Pay:</b> Flat Ⓜ{{ c.cur_rank.pay|int }}/shift. <b>XP:</b> <span class="up">+2</span> (5/5 pings) · <span class="up">+1</span> (3–4/5) · 0 (2/5) · <span class="down">−3 PIP</span> (0–1/5, Ⓜ25 severance).
+      {% endif %}
+    </div>
+    <div>
+      <div style="display:flex;justify-content:space-between;font-size:.78rem;" class="muted">
+        <span>XP: <b>{{ c.xp }}</b>{% if c.next_rank %} / {{ c.next_rank.min_xp }} → {{ c.next_rank.title }}{% else %} (MAX RANK){% endif %}</span>
+        <span>{{ c.total_shifts }} shift{{ '' if c.total_shifts == 1 else 's' }}</span>
+      </div>
+      <div class="career-xp-bar" style="margin-top:4px;"><div class="career-xp-fill" style="width:{{ c.pct }}%"></div></div>
+    </div>
+    <details class="small muted">
+      <summary style="cursor:pointer;">View promotion ladder</summary>
+      <div style="margin-top:6px;display:flex;flex-direction:column;gap:3px;">
+        {% for r in c.ranks %}
+        <div style="display:flex;justify-content:space-between;">
+          <span>{% if r.rank == c.cur_rank.rank %}<b>▶ {{ r.title }}</b>{% else %}{{ r.title }}{% endif %} ({{ r.min_xp }} XP)</span>
+          <span>{% if c.key == 'quant' %}≤Ⓜ{{ r.pay|int }}{% else %}Ⓜ{{ r.pay|int }}{% endif %}{% if r.bonus %} +Ⓜ{{ r.bonus|int }}{% endif %}</span>
+        </div>
+        {% endfor %}
+      </div>
+    </details>
+    <form method="post" action="{{ url_for('jobs_start') }}" style="margin-top:auto;">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <input type="hidden" name="career" value="{{ c.key }}">
+      {% if c.key == 'quant' and not quant_pledged %}
+      <label class="small muted" style="display:flex;align-items:flex-start;gap:7px;margin-bottom:8px;cursor:pointer;line-height:1.35;">
+        <input type="checkbox" name="pledge" value="1" required style="margin-top:2px;flex-shrink:0;">
+        <span><b>Honor Pledge (one-time):</b> I promise to do Quant shifts mentally — no calculators, scripts, or AI.</span>
+      </label>
+      {% endif %}
+      <button class="btn" style="width:100%;" {% if not can_work_today %}disabled aria-disabled="true"{% endif %}>
+        {% if active_shift and active_shift.career == c.key %}Shift in progress…{% elif can_work_today %}Clock in ({{ c.duration_label }}){% else %}Come back tomorrow{% endif %}
+      </button>
+    </form>
+  </div>
+  {% endfor %}
+</div>
+
+<div class="card" style="display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;">
+  <div>
+    <h2 style="margin:0;">🛋️ Collect Welfare · Ⓜ{{ WELFARE_AMOUNT|int }}</h2>
+    <p class="muted small" style="margin:4px 0 0;">Don't feel like working today? Grab an instant Ⓜ{{ WELFARE_AMOUNT|int }} check. Uses your daily slot (you can't collect welfare and work a job on the same day).</p>
+  </div>
+  <form method="post" action="{{ url_for('jobs_welfare') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <button class="btn btn-ghost" {% if not can_work_today %}disabled aria-disabled="true"{% endif %}>Collect Ⓜ{{ WELFARE_AMOUNT|int }} Welfare</button>
+  </form>
+</div>
+
+<div class="card" id="directory">
+  <h2>Company Directory</h2>
+  <p class="muted small">Everyone's highest job rank, daily salary/cap, and total paycheck history.</p>
+  {% if directory %}
+  <div class="table-scroll">
+  <table class="table stack-mobile">
+    <thead><tr><th>Employee</th><th>Top Career &amp; Rank</th><th class="num">Daily Pay</th><th class="num">Shifts</th><th class="num">Total Earned</th></tr></thead>
+    <tbody>
+    {% for d in directory %}
+      <tr class="{{ 'me' if d.is_me }}">
+        <td data-label="Employee">
+          <div class="lb-trader">
+            <a class="avatar sm" href="{{ url_for('public_profile', username=d.username) }}">{{ avatar_icon(d.avatar_key, d.username) }}</a>
+            <div>
+              <a class="lb-link {{ d.name_color }}" href="{{ url_for('public_profile', username=d.username) }}"><strong>{{ d.username }}</strong></a>{% if d.is_me %} <span class="muted small">(you)</span>{% endif %}
+              {% if d.title %}<span class="title-pill tc-{{ d.title_color }}">{{ d.title }}</span>{% endif %}
+            </div>
+          </div>
+        </td>
+        <td data-label="Career">{{ d.career_emoji }} <b>{{ d.rank_title }}</b> <span class="muted small">({{ d.career_name }} · R{{ d.rank_num }}/5)</span></td>
+        <td class="num" data-label="Daily Pay"><b>{% if d.career_key == 'quant' %}≤Ⓜ{{ d.salary|int }}{% else %}Ⓜ{{ d.salary|int }}{% endif %}</b></td>
+        <td class="num" data-label="Shifts">{{ d.total_shifts }}</td>
+        <td class="num up" data-label="Total Earned">Ⓜ{{ d.total_earned|money }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% else %}<p class="muted">Nobody has clocked in yet. Be the first employee!</p>{% endif %}
+</div>
+
+{% if recent_shifts %}
+<div class="card">
+  <h2>Your recent paystubs</h2>
+  <div class="table-scroll">
+  <table class="table stack-mobile">
+    <thead><tr><th>Date</th><th>Job</th><th>Result</th><th class="num">XP</th><th class="num">Paycheck</th></tr></thead>
+    <tbody>
+    {% for s in recent_shifts %}
+      <tr>
+        <td data-label="Date">{{ s.shift_date }}</td>
+        <td data-label="Job">{{ 'Welfare' if s.career == 'welfare' else s.career|title }}</td>
+        <td data-label="Result" class="small">{{ s.summary }}</td>
+        <td class="num {{ 'up' if s.xp_delta > 0 else ('down' if s.xp_delta < 0 else 'muted') }}" data-label="XP">{{ ('+' ~ s.xp_delta) if s.xp_delta > 0 else s.xp_delta }}</td>
+        <td class="num up" data-label="Paycheck">Ⓜ{{ s.payout|money }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</div>
+{% endif %}
+{% endblock %}

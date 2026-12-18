@@ -1110,7 +1110,7 @@ def test_activity_log_records_every_balance_change():
 
         assert [tuple(r)[:3] for r in log("ann")] == [("signup", 1000, 1000)]
         ann.post("/bonus", data={"csrf_token": csrf(ann.get("/"))})
-        assert log("ann")[-1]["kind"] == "bonus" and log("ann")[-1]["balance_after"] == 1100
+        assert log("ann")[-1]["kind"] == "bonus" and log("ann")[-1]["balance_after"] == 1050
 
         # buy / sell
         m1 = appmod.create_market(db, "Win?", RULES, "Other", closes, ["Yes", "No"], 1000)
@@ -1118,7 +1118,7 @@ def test_activity_log_records_every_balance_change():
         appmod.execute_trade(db, uid("ann"), m1, yes["id"], "buy", 200)
         appmod.execute_trade(db, uid("ben"), m1, no["id"], "buy", 50)
         buy = log("ann")[-1]
-        assert buy["kind"] == "buy" and buy["amount"] == -200 and buy["balance_after"] == 900
+        assert buy["kind"] == "buy" and buy["amount"] == -200 and buy["balance_after"] == 850
         assert "Bought" in buy["detail"] and "“Yes”" in buy["detail"]
         held = db.execute("SELECT shares FROM positions WHERE user_id=?", (uid("ann"),)).fetchone()[0]
         msg = appmod.execute_trade(db, uid("ann"), m1, yes["id"], "sell", held / 4)
@@ -1160,7 +1160,7 @@ def test_activity_log_records_every_balance_change():
 
         # pages: own log, admin can view others, non-admins can't
         page = ann.get("/activity/mine").get_data(as_text=True)
-        assert "Your balance history" in page and "Daily bonus" in page and "Win?" in page
+        assert "Your balance history" in page and "welfare" in page.lower() and "Win?" in page
         assert "Your balance history" in ann.get("/activity/mine?user=ben").get_data(as_text=True)   # ignored for non-admins
         other = admin.get("/activity/mine?user=ben").get_data(as_text=True)
         assert "ben&#39;s balance history" in other and "Refund: market cancelled" in other

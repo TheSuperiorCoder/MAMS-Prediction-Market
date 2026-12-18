@@ -64,16 +64,16 @@
       {% if not user or request.endpoint == 'how_it_works' %}<a href="{{ url_for('how_it_works') }}" {% if request.endpoint == 'how_it_works' %}class="active" aria-current="page"{% endif %}>How it works</a>{% endif %}
       {# Portfolio (also the Cash button), Activity and Propose are in the account menu #}
       {% if user %}
+        <a href="{{ url_for('jobs_page') }}" {% if request.endpoint == 'jobs_page' %}class="active" aria-current="page"{% endif %}>Jobs{% if has_active_shift %} <span class="badge" title="Active job shift">●</span>{% elif can_bonus %} <span class="badge" title="Daily shift or welfare ready">1</span>{% endif %}</a>
         <a href="{{ url_for('loans') }}" {% if request.endpoint in ('loans', 'my_credit', 'user_credit', 'loan_borrowers') %}class="active" aria-current="page"{% endif %}>Loans{% if loan_alerts %} <span class="badge" title="Loan offers for you or overdue loans">{{ loan_alerts }}</span>{% endif %}</a>
         {% if user.is_admin %}<a href="{{ url_for('admin') }}" {% if request.endpoint in ('admin', 'admin_review', 'admin_edit', 'admin_user', 'admin_log', 'admin_credit') %}class="active" aria-current="page"{% endif %}>Admin{% if pending_proposals %} <span class="badge" title="{{ pending_proposals }} proposal(s) waiting">{{ pending_proposals }}</span>{% endif %}</a>{% endif %}
       {% endif %}
 {% endmacro %}
 {% macro bonus_form(extra='') %}
-        {% if can_bonus %}
-          <form method="post" action="{{ url_for('bonus') }}" class="{{ extra }}">
-            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-            <button class="bonus-btn" data-bonus title="Claim your free daily {{ DAILY_BONUS|int }} {{ CURRENCY }}">+{{ DAILY_BONUS|int }}<span class="sr-only"> daily bonus</span></button>
-          </form>
+        {% if has_active_shift %}
+          <a class="bonus-btn {{ extra }}" href="{{ url_for('jobs_page') }}" title="Return to your active job shift">On shift</a>
+        {% elif can_bonus %}
+          <a class="bonus-btn {{ extra }}" href="{{ url_for('jobs_page') }}" title="Work today's shift or collect Ⓜ{{ DAILY_BONUS|int }} welfare">Jobs</a>
         {% endif %}
 {% endmacro %}
 <header class="topbar">

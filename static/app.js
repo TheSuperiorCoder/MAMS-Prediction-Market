@@ -2049,3 +2049,374 @@ function updateCasinoBalance(from, to, slotsCash) {
   form.addEventListener('change', e => { if (e.target.matches('input[type=radio]')) refresh(); });
   refresh();
 })();
+
+// Jobs & Careers live shift arena (Quant 2m sprint, Doctor 1m ER triage, SWE 1h Slack pings).
+(function setupJobsArena() {
+  const arena = document.getElementById('job-arena');
+  if (!arena) return;
+  const career = arena.dataset.career;
+  const csrf = arena.dataset.csrf;
+  const actionUrl = arena.dataset.actionUrl;
+  const finishUrl = arena.dataset.finishUrl;
+  const blurUrl = arena.dataset.blurUrl;
+  const duration = parseFloat(arena.dataset.duration) || 60;
+  const startWall = Date.now() - (parseFloat(arena.dataset.elapsed) || 0) * 1000;
+  let state = JSON.parse(arena.dataset.state || '{}');
+  let finished = false;
+  const timerEl = document.getElementById('job-timer');
+  const origTitle = document.title;
+
+  // Silent tab-switch / focus-loss tracking for timed shifts (Quant & Doctor); admin-visible only, zero deduction.
+  if (blurUrl && (career === 'quant' || career === 'doctor')) {
+    let lastBlurMs = 0;
+    const reportBlur = () => {
+      if (finished) return;
+      const now = Date.now();
+      if (now - lastBlurMs < 1500) return;
+      lastBlurMs = now;
+      const fd = new FormData();
+      fd.append('csrf_token', csrf);
+      try {
+        fetch(blurUrl, { method: 'POST', body: fd, keepalive: true, headers: { 'X-Requested-With': 'fetch' } });
+      } catch (_) {}
+    };
+    window.addEventListener('blur', reportBlur);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') reportBlur();
+    });
+  }
+
+  const elapsedNow = () => Math.max(0, (Date.now() - startWall) / 1000);
+  const fmtClock = sec => {
+    const s = Math.max(0, Math.ceil(sec));
+    const m = Math.floor(s / 60), r = s % 60;
+    return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+  };
+
+  async function autoFinish() {
+    if (finished) return;
+    finished = true;
+    document.title = origTitle;
+    const fd = new FormData();
+    fd.append('csrf_token', csrf);
+    try {
+      await fetch(finishUrl, { method: 'POST', body: fd, headers: { 'X-Requested-With': 'fetch' } });
+    } catch (_) {}
+    window.location.reload();
+  }
+
+  function pingBeep() {
+    try {
+      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      const osc = ctx.createOscillator(), g = ctx.createGain();
+      osc.type = 'sine'; osc.frequency.value = 740;
+      g.gain.setValueAtTime(0.08, ctx.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.25);
+      osc.connect(g); g.connect(ctx.destination);
+      osc.start(); osc.stop(ctx.currentTime + 0.26);
+    } catch (_) {}
+  }
+
+  if (career === 'quant') {
+    const qForm = document.getElementById('q-form');
+    const qInput = document.getElementById('q-input');
+    const qPrompt = document.getElementById('q-prompt');
+    const qFeedback = document.getElementById('q-feedback');
+    const qScore = document.getElementById('q-score');
+    const qWrong = document.getElementById('q-wrong');
+    const qStreak = document.getElementById('q-streak');
+    const qFast = document.getElementById('q-fast');
+    const qSkip = document.getElementById('q-skip');
+    let busy = false;
+    if (qPrompt) {
+      qPrompt.addEventListener('copy', e => {
+        e.preventDefault();
+        if (qFeedback) {
+          qFeedback.className = 'small down';
+          qFeedback.textContent = 'Copying questions is disabled during Quant shifts.';
+        }
+      });
+    }
+    if (qInput) {
+      qInput.addEventListener('paste', e => {
+        e.preventDefault();
+        if (qFeedback) {
+          qFeedback.className = 'small down';
+          qFeedback.textContent = 'Paste is disabled during Quant shifts — mental math only!';
+        }
+      });
+    }
+    async function submitQuant(skip) {
+      if (busy || finished) return;
+      const val = qInput.value.trim();
+      if (!skip && !val) return;
+      busy = true;
+      const fd = new FormData();
+      fd.append('csrf_token', csrf);
+      if (skip) fd.append('skip', '1');
+      else fd.append('answer', val);
+      try {
+        const res = await (await fetch(actionUrl, {
+          method: 'POST', body: fd, headers: { 'X-Requested-With': 'fetch' },
+        })).json();
+        if (res.finished) { window.location.reload(); return; }
+        if (res.ok) {
+          qScore.textContent = Number.isInteger(res.score) ? res.score : res.score.toFixed(1);
+          qWrong.textContent = res.wrong;
+          qStreak.textContent = res.streak;
+          if (qFast && typeof res.fast_solves === 'number') qFast.textContent = res.fast_solves;
+          qPrompt.textContent = res.next_prompt.prompt;
+          if (qSkip) qSkip.hidden = (res.attempt !== 2);
+          if (res.outcome === 'retry') {
+            qFeedback.className = 'small down';
+            qFeedback.textContent = '✗ Not quite — 2nd attempt! Get it right for +0.5 accuracy back, or Skip (no extra penalty).';
+          } else if (res.outcome === 'recovered') {
+            qFeedback.className = 'small up';
+            qFeedback.textContent = `✓ Recovered (+0.5 credit)! (${res.next_prompt.hint})`;
+          } else if (res.outcome === 'correct') {
+            qFeedback.className = 'small up';
+            qFeedback.textContent = res.fast
+              ? `⚡ Fast solve (+Ⓜ10)! (${res.next_prompt.hint})`
+              : `✓ Correct! (${res.next_prompt.hint})`;
+          } else {
+            qFeedback.className = 'small down';
+            qFeedback.textContent = `${res.outcome === 'skipped' ? '⏭ Skipped' : '✗ Wrong'} — answer was ${res.expected}. Next: ${res.next_prompt.hint}`;
+          }
+          qInput.value = '';
+          qInput.focus();
+        }
+      } catch (_) {}
+      finally { busy = false; }
+    }
+    if (qForm) {
+      qForm.addEventListener('submit', e => { e.preventDefault(); submitQuant(false); });
+    }
+    if (qSkip) {
+      qSkip.addEventListener('click', () => submitQuant(true));
+    }
+  }
+
+  if (career === 'doctor') {
+    const grid = document.getElementById('er-grid');
+    const savedEl = document.getElementById('er-saved');
+    const cbEl = document.getElementById('er-cb');
+    const statusEl = document.getElementById('er-status');
+    const TREATS = [
+      { key: 'oxygen', label: '💨 Oxygen' },
+      { key: 'iv',     label: '💧 IV Drip' },
+      { key: 'defib',  label: '⚡ Defib' },
+      { key: 'meds',   label: '💊 Rx Meds' },
+    ];
+    const LABELS = { oxygen: '💨 Needs Oxygen', iv: '💧 Needs IV Drip', defib: '⚡ Needs Defib', meds: '💊 Needs Rx Meds' };
+    const SEV_LABELS = { critical: '🔴 CRITICAL', urgent: '🟡 URGENT', stable: '🟢 STABLE' };
+    const cardMap = new Map();  // pid -> DOM node (never rebuilt on timer ticks so clicks NEVER drop!)
+    let noteEl = null;
+    let busy = false;
+
+    function buildCard(p) {
+      const el = document.createElement('div');
+      el.className = 'er-patient';
+      el.dataset.pid = String(p.id);
+      el.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+          <span class="small" style="font-weight:800;" data-sev></span>
+          <span class="muted small" data-step></span>
+        </div>
+        <div style="font-weight:700;font-size:.9rem;" data-name></div>
+        <div><span class="tag" data-need></span> <span class="muted small" data-sec></span></div>
+        <div class="er-bar"><div class="er-bar-fill" data-fill></div></div>
+        <div class="er-btns">${TREATS.map(t => `<button type="button" class="btn btn-small btn-ghost" data-treat="${t.key}">${t.label}</button>`).join('')}</div>`;
+      el.querySelector('[data-name]').textContent = p.name;
+      el.querySelector('[data-sev]').textContent = SEV_LABELS[p.severity] || '🟡 URGENT';
+      return el;
+    }
+
+    function updateCard(el, p, nowSec) {
+      const total = Math.max(1, p.deadline - p.arrive);
+      const pct = Math.max(0, Math.min(100, ((p.deadline - nowSec) / total) * 100));
+      el.classList.toggle('critical', pct < 35 || p.severity === 'critical');
+      el.querySelector('[data-need]').textContent = LABELS[p.need] || p.need;
+      el.querySelector('[data-sec]').textContent = `${Math.max(0, p.deadline - nowSec).toFixed(1)}s`;
+      el.querySelector('[data-fill]').style.width = `${pct.toFixed(1)}%`;
+      const steps = p.steps || [p.need];
+      el.querySelector('[data-step]').textContent = steps.length > 1 ? `Step ${(p.step_idx || 0) + 1}/${steps.length}` : '';
+    }
+
+    function renderER() {
+      const nowSec = elapsedNow();
+      const patients = state.patients || [];
+      let localCb = 0;
+      const visibleIds = new Set();
+      const visible = [];
+      patients.forEach(p => {
+        if (p.status === 'code_blue') { localCb++; return; }
+        if (p.status === 'saved') return;
+        if (nowSec > p.deadline) { localCb++; return; }
+        if (nowSec >= p.arrive) { visibleIds.add(p.id); visible.push(p); }
+      });
+      const totalCb = Math.max(state.code_blues || 0, localCb);
+      cbEl.textContent = totalCb;
+      savedEl.textContent = state.saved || 0;
+      // Auto-end immediately once Malpractice (2+ Code Blues) is reached
+      if (totalCb >= 2 && !finished) { autoFinish(); return; }
+
+      // Remove cards that are no longer active
+      for (const [pid, node] of cardMap.entries()) {
+        if (!visibleIds.has(pid)) {
+          node.remove();
+          cardMap.delete(pid);
+        }
+      }
+
+      if (!visible.length) {
+        if (!noteEl) {
+          noteEl = document.createElement('div');
+          noteEl.className = 'note';
+          grid.appendChild(noteEl);
+        }
+        const nextP = patients.find(p => p.status === 'pending' && p.arrive > nowSec);
+        noteEl.textContent = nextP
+          ? `Next patient arriving in ${Math.max(1, Math.ceil(nextP.arrive - nowSec))}s…`
+          : 'All patients handled! Wrapping up shift…';
+        return;
+      }
+      if (noteEl) { noteEl.remove(); noteEl = null; }
+
+      // Add newly arrived cards and update existing cards in-place (zero DOM teardown!)
+      visible.forEach(p => {
+        let node = cardMap.get(p.id);
+        if (!node) {
+          node = buildCard(p);
+          cardMap.set(p.id, node);
+          grid.appendChild(node);
+        }
+        updateCard(node, p, nowSec);
+      });
+    }
+
+    if (grid) {
+      grid.addEventListener('click', async e => {
+        const btn = e.target.closest('[data-treat]');
+        if (!btn || busy || finished) return;
+        const card = btn.closest('[data-pid]');
+        if (!card) return;
+        busy = true;
+        const fd = new FormData();
+        fd.append('csrf_token', csrf);
+        fd.append('patient_id', card.dataset.pid);
+        fd.append('treatment', btn.dataset.treat);
+        try {
+          const res = await (await fetch(actionUrl, {
+            method: 'POST', body: fd, headers: { 'X-Requested-With': 'fetch' },
+          })).json();
+          if (res.finished) { window.location.reload(); return; }
+          if (res.ok) {
+            state.patients = res.patients;
+            state.saved = res.saved;
+            state.code_blues = res.code_blues;
+            statusEl.className = 'small ' + (res.treated ? 'up' : 'down');
+            statusEl.textContent = res.message;
+            renderER();
+          }
+        } catch (_) {}
+        finally { busy = false; }
+      });
+      renderER();
+      setInterval(() => { if (!finished) renderER(); }, 150);
+    }
+  }
+
+  if (career === 'swe') {
+    const pingsEl = document.getElementById('swe-pings');
+    const waitBox = document.getElementById('swe-wait-box');
+    const nextInEl = document.getElementById('swe-next-in');
+    const pingBox = document.getElementById('swe-ping-box');
+    const headerEl = document.getElementById('swe-ping-header');
+    const sentEl = document.getElementById('swe-sentence');
+    const sweForm = document.getElementById('swe-form');
+    const sweInput = document.getElementById('swe-input');
+    const fbEl = document.getElementById('swe-feedback');
+    let lastBeeped = -1, currentPingIdx = -1, busy = false;
+
+    if (sweInput) {
+      sweInput.addEventListener('paste', e => {
+        e.preventDefault();
+        fbEl.className = 'small down';
+        fbEl.textContent = 'Paste disabled — HR says you have to actually type it!';
+      });
+    }
+
+    function renderSWE() {
+      const el = elapsedNow();
+      const pings = state.pings || [];
+      let livePing = null, nextPing = null;
+      pingsEl.innerHTML = pings.map(p => {
+        let cls = '', st = `${p.minute}m`;
+        if (p.done) { cls = ' done'; st = `✓ ${p.minute}m`; }
+        else if (el >= p.open_sec && el <= p.close_sec) { cls = ' live'; st = `🔔 ${p.minute}m`; livePing = p; }
+        else if (el > p.close_sec) { cls = ' missed'; st = `✗ ${p.minute}m`; }
+        else if (!nextPing) { nextPing = p; }
+        return `<div class="swe-ping-dot${cls}">Ping ${p.index + 1}<br>${st}</div>`;
+      }).join('');
+
+      if (livePing) {
+        waitBox.hidden = true;
+        pingBox.hidden = false;
+        const left = Math.max(0, Math.ceil(livePing.close_sec - el));
+        headerEl.textContent = `🔔 Slack Ping #${livePing.index + 1} — ${fmtClock(left)} left!`;
+        if (currentPingIdx !== livePing.index) {
+          currentPingIdx = livePing.index;
+          sentEl.textContent = livePing.sentence;
+          sweInput.value = '';
+          if (lastBeeped !== livePing.index) { lastBeeped = livePing.index; pingBeep(); }
+        }
+        document.title = `🔔 SLACK PING! (${fmtClock(left)}) · Jobs`;
+      } else {
+        currentPingIdx = -1;
+        pingBox.hidden = true;
+        waitBox.hidden = false;
+        document.title = origTitle;
+        nextInEl.textContent = nextPing
+          ? `Ping #${nextPing.index + 1} in ${fmtClock(nextPing.open_sec - el)}`
+          : 'All pings finished — shift wraps up at 00:00.';
+      }
+    }
+
+    if (sweForm) {
+      sweForm.addEventListener('submit', async e => {
+        e.preventDefault();
+        if (busy || finished || currentPingIdx < 0) return;
+        busy = true;
+        const fd = new FormData();
+        fd.append('csrf_token', csrf);
+        fd.append('ping_index', String(currentPingIdx));
+        fd.append('text', sweInput.value);
+        try {
+          const res = await (await fetch(actionUrl, {
+            method: 'POST', body: fd, headers: { 'X-Requested-With': 'fetch' },
+          })).json();
+          if (res.finished) { window.location.reload(); return; }
+          if (res.ok) {
+            state.pings = res.pings;
+            state.completed = res.completed;
+            fbEl.className = 'small ' + (res.answered ? 'up' : 'down');
+            fbEl.textContent = res.message;
+            if (res.answered) sweInput.value = '';
+            renderSWE();
+          }
+        } catch (_) {}
+        finally { busy = false; }
+      });
+    }
+    renderSWE();
+    setInterval(() => { if (!finished) renderSWE(); }, 500);
+  }
+
+  function tickClock() {
+    const rem = duration - elapsedNow();
+    if (timerEl) timerEl.textContent = fmtClock(rem);
+    if (rem <= 0 && !finished) autoFinish();
+  }
+  tickClock();
+  setInterval(tickClock, 500);
+})();

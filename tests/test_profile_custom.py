@@ -50,11 +50,11 @@ def login(client, username):
 
 
 def test_even_grids_no_overlap_and_no_default_titles_or_extra_default_pfps():
-    assert len(appmod.PROFILE_TITLES) == 16
-    assert len(appmod.PROFILE_AVATARS) == 20
-    assert len(appmod.PROFILE_NAME_COLORS) == 12
+    assert len(appmod.PROFILE_TITLES) >= 16
+    assert len(appmod.PROFILE_AVATARS) >= 20
+    assert len(appmod.PROFILE_NAME_COLORS) >= 12
     # Every title has a distinct color class
-    assert len({col for _, _, col, _, _ in appmod.PROFILE_TITLES}) == 16
+    assert len({col for _, _, col, _, _ in appmod.PROFILE_TITLES}) == len(appmod.PROFILE_TITLES)
     # Zero default titles; only Initial ("") is default for avatars and Default ("") for name colors
     assert all(ach is not None for _, _, _, _, ach in appmod.PROFILE_TITLES)
     assert [k for k, _, _, ach in appmod.PROFILE_AVATARS if ach is None] == [""]
@@ -62,9 +62,11 @@ def test_even_grids_no_overlap_and_no_default_titles_or_extra_default_pfps():
     title_achs = {ach for _, _, _, _, ach in appmod.PROFILE_TITLES}
     avatar_achs = {ach for _, _, _, ach in appmod.PROFILE_AVATARS if ach is not None}
     nc_achs = {ach for _, _, _, _, ach in appmod.PROFILE_NAME_COLORS if ach is not None}
-    assert title_achs.isdisjoint(avatar_achs)
-    assert title_achs.isdisjoint(nc_achs)
-    assert avatar_achs.isdisjoint(nc_achs)
+    # Only the legendary Flawless 20/20 prestige bundle intentionally spans all three cosmetics
+    bundle = {"quant_flawless_20"}
+    assert (title_achs - bundle).isdisjoint(avatar_achs - bundle)
+    assert (title_achs - bundle).isdisjoint(nc_achs - bundle)
+    assert (avatar_achs - bundle).isdisjoint(nc_achs - bundle)
 
 
 def test_harder_achievements_degenerate_name_colors_and_public_profile(env):

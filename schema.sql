@@ -285,6 +285,40 @@ CREATE TABLE IF NOT EXISTS user_weekly_awards (
     PRIMARY KEY (user_id, award_key)
 );
 
+-- Per-career job progression (switching careers never resets XP; each career tracks its own rank & XP).
+CREATE TABLE IF NOT EXISTS user_careers (
+    user_id      INTEGER NOT NULL REFERENCES users(id),
+    career       TEXT NOT NULL,                -- quant | doctor | swe
+    xp           INTEGER NOT NULL DEFAULT 0,
+    total_shifts INTEGER NOT NULL DEFAULT 0,
+    clean_shifts INTEGER NOT NULL DEFAULT 0,   -- flawless shifts (0 code blues / 5-5 pings / >=90% quant)
+    firings      INTEGER NOT NULL DEFAULT 0,
+    total_earned REAL NOT NULL DEFAULT 0,
+    updated_at   TEXT NOT NULL,
+    PRIMARY KEY (user_id, career)
+);
+
+-- Daily job shift or welfare claim (UNIQUE(user_id, shift_date) enforces strictly 1 shift OR welfare per day).
+CREATE TABLE IF NOT EXISTS job_shifts (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id     INTEGER NOT NULL REFERENCES users(id),
+    career      TEXT NOT NULL,                 -- quant | doctor | swe | welfare
+    shift_date  TEXT NOT NULL,                 -- YYYY-MM-DD (school wall-clock)
+    status      TEXT NOT NULL DEFAULT 'active',-- active | done
+    started_at  TEXT NOT NULL,
+    ends_at     TEXT NOT NULL,
+    state       TEXT NOT NULL DEFAULT '{}',    -- JSON shift state
+    payout      REAL NOT NULL DEFAULT 0,
+    xp_delta    INTEGER NOT NULL DEFAULT 0,
+    outcome     TEXT NOT NULL DEFAULT '',      -- pass | fast | coast | fired | welfare
+    summary     TEXT NOT NULL DEFAULT '',
+    tab_leaves  INTEGER NOT NULL DEFAULT 0,    -- how many times the player left the tab during shift (admin audit)
+    finished_at TEXT,
+    UNIQUE (user_id, shift_date)
+);
+CREATE INDEX IF NOT EXISTS idx_job_shifts_user_status ON job_shifts(user_id, status);
+CREATE INDEX IF NOT EXISTS idx_job_shifts_career ON job_shifts(career, status);
+
 -- ---- Alt detection (see security.py). None of these tables has a foreign key to users: names are copied in and rows
 -- survive an account being deleted, so a deleted alt's device and IP keep catching the next alt. Times are epoch seconds.
 

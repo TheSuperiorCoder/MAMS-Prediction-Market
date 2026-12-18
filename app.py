@@ -34,6 +34,7 @@ import brackets
 import casino
 import credit
 import eventlog
+import jobs
 import lmsr
 import ratelimit
 import security
@@ -52,7 +53,7 @@ os.makedirs(INSTANCE_DIR, exist_ok=True)
 DB_PATH = os.environ.get("MAMS_DB", os.path.join(INSTANCE_DIR, "mams.db"))
 
 STARTING_BALANCE = 1000.0
-DAILY_BONUS = 100.0
+DAILY_BONUS = jobs.WELFARE_AMOUNT
 MIN_BET = 1.0
 MAX_TRADE_VALUE = 1e9  # the largest amount (coins to spend or shares to sell) a trade or quote accepts
 CURRENCY = "MAMS Bucks"
@@ -358,7 +359,8 @@ NEW_COLUMNS = {
               ("profile_avatar", "TEXT NOT NULL DEFAULT ''"),
               ("profile_name_color", "TEXT NOT NULL DEFAULT ''"),
               # net worth already taxed (see collect_income_tax); NULL until first seen
-              ("tax_mark", "REAL")],
+              ("tax_mark", "REAL"),
+              ("quant_pledged", "INTEGER NOT NULL DEFAULT 0")],
     "comments": [("hidden", "INTEGER NOT NULL DEFAULT 0")],
     "login_challenges": [("email", "TEXT")],  # the address being confirmed
     "markets": [("rules_source", "TEXT NOT NULL DEFAULT ''"), ("rules_otherwise", "TEXT NOT NULL DEFAULT ''"),
@@ -398,6 +400,7 @@ NEW_COLUMNS = {
               # late_at: when the first late fee was added; penalty: all late fees so far; late_fees: how many
               ("late_at", "TEXT"), ("penalty", "REAL NOT NULL DEFAULT 0"),
               ("late_fees", "INTEGER NOT NULL DEFAULT 0")],
+    "job_shifts": [("tab_leaves", "INTEGER NOT NULL DEFAULT 0")],
 }
 
 
@@ -3505,6 +3508,7 @@ def _run_housekeeping(db):
     settle_black_friday(db)
     set_missing_tax_marks(db)
     settle_due_lottery(db)
+    settle_due_jobs(db)
 
 
 @app.before_request
@@ -3894,6 +3898,9 @@ def admin_required(view):
 @app.context_processor
 def inject_globals():
     can_bonus = bool(g.user) and g.user["last_bonus"] != date.today().isoformat()
+    has_active_shift = bool(g.user and get_db().execute(
+        "SELECT 1 FROM job_shifts WHERE user_id = ? AND status = 'active' LIMIT 1", (g.user["id"],)
+    ).fetchone())
     pending = 0
     if g.user and g.user["is_admin"]:
         pending = get_db().execute("SELECT COUNT(*) FROM proposals WHERE status = 'pending'").fetchone()[0]
@@ -3908,7 +3915,8 @@ def inject_globals():
     promo = None
     if black_friday_active():
         promo = {"progress": black_friday_progress(get_db(), g.user) if g.user else None}
-    return {"csrf_token": csrf_token, "user": g.user, "can_bonus": can_bonus, "pending_proposals": pending,
+    return {"csrf_token": csrf_token, "user": g.user, "can_bonus": can_bonus, "has_active_shift": has_active_shift,
+            "pending_proposals": pending,
             "promo": promo, "BLACK_FRIDAY_BONUS": BLACK_FRIDAY_BONUS, "PROMO_MIN_BET": PROMO_MIN_BET,
             "loan_alerts": loan_alerts,
             "SCHOOL_TZ": os.environ.get("TZ", "America/New_York"),
@@ -4504,10 +4512,15 @@ PROFILE_TITLES = [
     ("paper_hands",   "Paper Hands",     "c13", "Sell or cash out early 15+ times", "paper_hands"),
     ("contrarian",    "Contrarian",      "c14", "Place 15+ Against bets in multiple-choice markets", "contrarian"),
     ("streak_hunter", "Streak Hunter",   "c15", "Hit a 6+ streak in Hi-Lo or 7+ safe tiles in Mines", "streak_hunter"),
+    ("employment",    "E*mployment",     "c16", "Complete 10+ job shifts across any career", "jobs_10"),
+    ("md_quant",      "Managing Director", "c17", "Reach Rank 5 (Managing Director) in Wall Street Quant", "quant_r5"),
+    ("chief_surgeon", "Chief of Surgery",  "c18", "Reach Rank 5 (Chief of Surgery) in Doctor / Surgeon", "doctor_r5"),
+    ("welfare_queen", "Welfare Queen",   "c19", "Collect Welfare 10+ times", "welfare_10"),
+    ("savant_20",     "20/20 Savant",    "savant", "Flawless 20/20 (100% accuracy) Quant shift at Managing Director", "quant_flawless_20"),
 ]
 
 PROFILE_AVATARS = [
-    # (key, label, requirement, achievement_key_or_None) — 20 vector SVG avatars (5x4)
+    # (key, label, requirement, achievement_key_or_None) — vector SVG avatars
     ("",               "Initial",               "Default", None),
     ("av_owl",         "MAMS Goat",             "Place 10+ market trades", "trades_10"),
     ("av_bull",        "Wall St Bull",          "Win 5+ resolved markets", "wins_5"),
@@ -4528,22 +4541,29 @@ PROFILE_AVATARS = [
     ("av_bracket",     "Bracket King",          "Finish 1st place in a bracket", "bracket_1st"),
     ("weekly_loser",   "Biggest Loser",         "Weekly Award: Biggest weekly loser on the leaderboard", "weekly_loser"),
     ("weekly_degen",   "High Roller",           "Weekly Award: Biggest weekly degen (most casino + lotto spend)", "weekly_degen"),
+    ("av_quant_desk",  "Jane Street",           "Earn Ⓜ350+ in a single Wall Street Quant shift", "quant_350"),
+    ("av_doctor",      "Stethoscope",           "Complete 15+ flawless (0 Code Blue) Doctor ER shifts", "doctor_clean_15"),
+    ("av_swe",         "Rubber Duck",           "Reach Rank 5 (L7 Principal) in Corporate SWE", "swe_r5"),
+    ("av_savant_20",   "20/20 Legend",          "Flawless 20/20 (100% accuracy) Quant shift at Managing Director", "quant_flawless_20"),
 ]
 
 PROFILE_NAME_COLORS = [
-    # (key, label, css_class, requirement, achievement_key_or_None) — 12 colors (3x4)
-    ("",             "Default",      "",             "Default", None),
-    ("nc_sky",       "Ice Blue",     "nc-sky",       "Trade in 5+ different markets", "mkts_5"),
-    ("nc_emerald",   "Emerald",      "nc-emerald",   "Win Ⓜ2,500+ total in market payouts", "payouts_2500"),
-    ("nc_crimson",   "Crimson",      "nc-crimson",   "Wager Ⓜ5,000+ total in the casino", "wager_5k"),
-    ("nc_violet",    "Royal Violet", "nc-violet",    "Place 10+ bets in Moving-Line markets", "ml_10"),
-    ("nc_gold",      "Solid Gold",   "nc-gold",      "Hold a 750+ credit score", "credit_750"),
-    ("nc_meltdown",  "Meltdown",     "nc-meltdown",  "Lose Ⓜ10,000+ in resolved markets, or drop under Ⓜ25 after holding Ⓜ10,000+", "meltdown"),
-    ("nc_matrix",    "Matrix",       "nc-matrix",    "Score 5+ correct picks across brackets", "bracket_picks_5"),
-    ("nc_sunset",    "Vaporwave",    "nc-sunset",    "Win 3+ markets bought under 20% odds and place 25+ Against bets", "vaporwave"),
-    ("nc_holo",      "Holographic",  "nc-holo",      "Finish 1st in 2+ brackets, or win Ⓜ25,000+ in resolved markets", "holographic"),
-    ("nc_rainbow",   "Prismatic",    "nc-rainbow",   "Unlock 10+ achievements total", "ach_10"),
-    ("nc_invisible", "Invisible",    "nc-invisible", "Reach Ⓜ500,000 net worth or unlock 18+ achievements", "invisible_tier"),
+    # (key, label, css_class, requirement, achievement_key_or_None)
+    ("",             "Default",          "",             "Default", None),
+    ("nc_sky",       "Ice Blue",         "nc-sky",       "Trade in 5+ different markets", "mkts_5"),
+    ("nc_emerald",   "Emerald",          "nc-emerald",   "Win Ⓜ2,500+ total in market payouts", "payouts_2500"),
+    ("nc_crimson",   "Crimson",          "nc-crimson",   "Wager Ⓜ5,000+ total in the casino", "wager_5k"),
+    ("nc_violet",    "Royal Violet",     "nc-violet",    "Place 10+ bets in Moving-Line markets", "ml_10"),
+    ("nc_gold",      "Solid Gold",       "nc-gold",      "Hold a 750+ credit score", "credit_750"),
+    ("nc_meltdown",  "Meltdown",         "nc-meltdown",  "Lose Ⓜ10,000+ in resolved markets, or drop under Ⓜ25 after holding Ⓜ10,000+", "meltdown"),
+    ("nc_matrix",    "Matrix",           "nc-matrix",    "Score 5+ correct picks across brackets", "bracket_picks_5"),
+    ("nc_sunset",    "Vaporwave",        "nc-sunset",    "Win 3+ markets bought under 20% odds and place 25+ Against bets", "vaporwave"),
+    ("nc_holo",      "Holographic",      "nc-holo",      "Finish 1st in 2+ brackets, or win Ⓜ25,000+ in resolved markets", "holographic"),
+    ("nc_executive", "C-Suite Platinum", "nc-exec",      "Reach Max Rank (Rank 5) in any career on Jobs", "any_career_r5"),
+    ("nc_pip",       "On a PIP",         "nc-pip",       "Get fired / PIP'd (-3 XP) 3+ times across any jobs", "fired_3"),
+    ("nc_savant",    "Quantum Gold",     "nc-savant",    "Flawless 20/20 (100% accuracy) Quant shift at Managing Director", "quant_flawless_20"),
+    ("nc_rainbow",   "Prismatic",        "nc-rainbow",   "Unlock 10+ achievements total", "ach_10"),
+    ("nc_invisible", "Invisible",        "nc-invisible", "Reach Ⓜ500,000 net worth or unlock 18+ achievements", "invisible_tier"),
 ]
 
 _SECRET_TITLES = [
@@ -4769,9 +4789,52 @@ def unlocked_achievements_with_progress(db, user_id):
     if cred and cred["score"] is not None and cred["score"] >= 750:
         got.add("credit_750")
 
-    # Persisted + live weekly leaderboard awards (Weekly MVP title, Meltdown color, High Roller PFP)
+    # Persisted + live weekly leaderboard awards (Weekly MVP title, Biggest Loser / High Roller PFPs)
     for row in db.execute("SELECT award_key FROM user_weekly_awards WHERE user_id = ?", (user_id,)):
         got.add(row["award_key"])
+
+    # Job & Career achievements
+    car_rows = {r["career"]: r for r in db.execute("SELECT * FROM user_careers WHERE user_id = ?", (user_id,))}
+    total_job_shifts = sum(int(r["total_shifts"]) for r in car_rows.values())
+    total_firings = sum(int(r["firings"]) for r in car_rows.values())
+    q_xp = int(car_rows["quant"]["xp"]) if "quant" in car_rows else 0
+    d_xp = int(car_rows["doctor"]["xp"]) if "doctor" in car_rows else 0
+    s_xp = int(car_rows["swe"]["xp"]) if "swe" in car_rows else 0
+    d_clean = int(car_rows["doctor"]["clean_shifts"]) if "doctor" in car_rows else 0
+    q_rank = jobs.rank_for_xp("quant", q_xp)[0]["rank"]
+    d_rank = jobs.rank_for_xp("doctor", d_xp)[0]["rank"]
+    s_rank = jobs.rank_for_xp("swe", s_xp)[0]["rank"]
+    welfare_cnt = db.execute(
+        "SELECT COUNT(*) FROM job_shifts WHERE user_id = ? AND career = 'welfare' AND status = 'done'", (user_id,)
+    ).fetchone()[0]
+    best_quant_pay = float(db.execute(
+        "SELECT COALESCE(MAX(payout), 0) FROM job_shifts WHERE user_id = ? AND career = 'quant' AND status = 'done'",
+        (user_id,),
+    ).fetchone()[0] or 0.0)
+    if total_job_shifts >= 10:
+        got.add("jobs_10")
+    if q_rank >= 5:
+        got.add("quant_r5")
+    if d_rank >= 5:
+        got.add("doctor_r5")
+    if s_rank >= 5:
+        got.add("swe_r5")
+    if max(q_rank, d_rank, s_rank) >= 5:
+        got.add("any_career_r5")
+    if welfare_cnt >= 10:
+        got.add("welfare_10")
+    if best_quant_pay >= 350.0 - EPS:
+        got.add("quant_350")
+    if d_clean >= 15:
+        got.add("doctor_clean_15")
+    if total_firings >= 3:
+        got.add("fired_3")
+    flawless_md_cnt = db.execute(
+        "SELECT COUNT(*) FROM job_shifts WHERE user_id = ? AND career = 'quant' AND outcome = 'flawless_md' AND status = 'done'",
+        (user_id,),
+    ).fetchone()[0]
+    if flawless_md_cnt >= 1:
+        got.add("quant_flawless_20")
 
     # Meta achievements (evaluated after all base achievements)
     base_count = len(got)
@@ -4826,6 +4889,16 @@ def unlocked_achievements_with_progress(db, user_id):
         "weekly_degen": "Earned!" if "weekly_degen" in got else "Finish #1 weekly degen",
         "ach_10": f"Achievements: {base_count} / 10",
         "invisible_tier": f"Peak Ⓜ{peak:,.0f}/Ⓜ500k or {base_count}/18 achievements",
+        "jobs_10": f"Job shifts completed: {total_job_shifts} / 10",
+        "quant_r5": f"Quant XP: {q_xp} / 40 (Rank {q_rank}/5)",
+        "quant_flawless_20": "Unlocked!" if "quant_flawless_20" in got else "0 / 1 flawless 20/20 MD shift",
+        "doctor_r5": f"Doctor XP: {d_xp} / 50 (Rank {d_rank}/5)",
+        "swe_r5": f"SWE XP: {s_xp} / 20 (Rank {s_rank}/5)",
+        "any_career_r5": f"Highest career rank: Rank {max(q_rank, d_rank, s_rank)} / 5",
+        "welfare_10": f"Welfare checks collected: {welfare_cnt} / 10",
+        "quant_350": f"Best Quant shift: Ⓜ{best_quant_pay:,.0f} / Ⓜ350",
+        "doctor_clean_15": f"Flawless ER shifts: {d_clean} / 15",
+        "fired_3": f"Times fired / PIP'd: {total_firings} / 3",
     })
     return got, prog
 
@@ -5163,24 +5236,444 @@ def logout():
     return redirect(url_for("index"))
 
 
+def claim_welfare(db, user_id):
+    """Collect today's Ⓜ50 welfare check, consuming today's single job/welfare daily slot. Returns True if paid."""
+    today = date.today().isoformat()
+    now_s = now_str()
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        already = db.execute(
+            "SELECT 1 FROM job_shifts WHERE user_id = ? AND shift_date = ? LIMIT 1", (user_id, today)
+        ).fetchone()
+        u = db.execute("SELECT last_bonus FROM users WHERE id = ?", (user_id,)).fetchone()
+        if already or (u and u["last_bonus"] == today):
+            db.execute("ROLLBACK")
+            return False
+        db.execute("UPDATE users SET balance = ROUND(balance + ?, 2), last_bonus = ? WHERE id = ?",
+                   (jobs.WELFARE_AMOUNT, today, user_id))
+        db.execute(
+            "INSERT INTO job_shifts (user_id, career, shift_date, status, started_at, ends_at, state, "
+            "payout, xp_delta, outcome, summary, finished_at) VALUES (?, 'welfare', ?, 'done', ?, ?, '{}', ?, 0, 'welfare', ?, ?)",
+            (user_id, today, now_s, now_s, jobs.WELFARE_AMOUNT,
+             f"Collected Ⓜ{jobs.WELFARE_AMOUNT:.0f} welfare check (unemployed behavior)", now_s),
+        )
+        log_activity(db, user_id, "bonus", jobs.WELFARE_AMOUNT, None,
+                     f"Collected Ⓜ{jobs.WELFARE_AMOUNT:,.2f} welfare check (unemployed behavior)")
+        db.execute("COMMIT")
+        return True
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+
+
+def _finish_job_shift_tx(db, shift_row, elapsed_sec=None):
+    """Finalize an active job shift inside an open DB transaction. Returns result dict."""
+    uid = shift_row["user_id"]
+    career = shift_row["career"]
+    state = json.loads(shift_row["state"] or "{}")
+    now_dt = datetime.now()
+    now_s = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+    if elapsed_sec is None:
+        elapsed_sec = max(0.0, (now_dt - parse_dt(shift_row["started_at"])).total_seconds())
+
+    car = db.execute("SELECT * FROM user_careers WHERE user_id = ? AND career = ?", (uid, career)).fetchone()
+    old_xp = int(car["xp"]) if car else 0
+    prev_clean = int(car["clean_shifts"]) if car else 0
+    old_rank_info, _ = jobs.rank_for_xp(career, old_xp)
+
+    if career == "quant":
+        payout, xp_delta, outcome, summary, is_clean = jobs.settle_quant_shift(state, old_rank_info)
+    elif career == "doctor":
+        payout, xp_delta, outcome, summary, is_clean = jobs.settle_doctor_shift(state, old_rank_info, elapsed_sec, prev_clean)
+    else:
+        payout, xp_delta, outcome, summary, is_clean = jobs.settle_swe_shift(state, old_rank_info)
+
+    new_xp, old_r, new_r, grad_bonus = jobs.apply_xp_delta(career, old_xp, xp_delta)
+    total_pay = cents(payout + grad_bonus)
+    promo_note = ""
+    if new_r["rank"] > old_r["rank"]:
+        promo_note = f" Promoted to {new_r['title']}!" + (f" (+Ⓜ{grad_bonus:,.0f} graduation bonus)" if grad_bonus > 0 else "")
+    elif new_r["rank"] < old_r["rank"]:
+        promo_note = f" Demoted to {new_r['title']}."
+    full_summary = summary + promo_note
+
+    if car is None:
+        db.execute(
+            "INSERT INTO user_careers (user_id, career, xp, total_shifts, clean_shifts, firings, total_earned, updated_at) "
+            "VALUES (?, ?, ?, 1, ?, ?, ?, ?)",
+            (uid, career, new_xp, 1 if is_clean else 0, 1 if outcome == "fired" else 0, total_pay, now_s),
+        )
+    else:
+        db.execute(
+            "UPDATE user_careers SET xp = ?, total_shifts = total_shifts + 1, clean_shifts = clean_shifts + ?, "
+            "firings = firings + ?, total_earned = ROUND(total_earned + ?, 2), updated_at = ? "
+            "WHERE user_id = ? AND career = ?",
+            (new_xp, 1 if is_clean else 0, 1 if outcome == "fired" else 0, total_pay, now_s, uid, career),
+        )
+    db.execute(
+        "UPDATE job_shifts SET status = 'done', state = ?, payout = ?, xp_delta = ?, outcome = ?, summary = ?, finished_at = ? "
+        "WHERE id = ?",
+        (json.dumps(state), total_pay, xp_delta, outcome, full_summary, now_s, shift_row["id"]),
+    )
+    if total_pay > 0:
+        db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (total_pay, uid))
+    log_activity(db, uid, "job", total_pay, None, f"{jobs.CAREERS[career]['name']} ({old_r['title']}): {full_summary}")
+    return {
+        "career": career, "payout": total_pay, "base_pay": payout, "grad_bonus": grad_bonus,
+        "xp_delta": xp_delta, "new_xp": new_xp, "old_rank": old_r, "new_rank": new_r,
+        "outcome": outcome, "summary": full_summary,
+    }
+
+
+def settle_due_jobs(db):
+    """Auto-settle any active job shifts whose shift timer has expired (e.g. a 1-hour SWE shift)."""
+    now_s = now_str()
+    due = db.execute("SELECT * FROM job_shifts WHERE status = 'active' AND ends_at <= ?", (now_s,)).fetchall()
+    if not due:
+        return 0
+    db.execute("BEGIN IMMEDIATE")
+    count = 0
+    try:
+        for row in db.execute("SELECT * FROM job_shifts WHERE status = 'active' AND ends_at <= ?", (now_s,)).fetchall():
+            dur = jobs.CAREERS[row["career"]]["duration_sec"]
+            _finish_job_shift_tx(db, row, elapsed_sec=float(dur))
+            count += 1
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return count
+
+
+def start_job_shift(db, user_id, career):
+    """Start today's job shift in `career` ('quant' | 'doctor' | 'swe'). Consumes today's daily slot."""
+    if career not in jobs.CAREERS:
+        raise TradeError("Pick a valid career.")
+    settle_due_jobs(db)
+    today = date.today().isoformat()
+    now_dt = datetime.now()
+    now_s = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+    ends_s = (now_dt + timedelta(seconds=jobs.CAREERS[career]["duration_sec"])).strftime("%Y-%m-%d %H:%M:%S")
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        already = db.execute(
+            "SELECT career, status FROM job_shifts WHERE user_id = ? AND shift_date = ? LIMIT 1", (user_id, today)
+        ).fetchone()
+        u = db.execute("SELECT last_bonus FROM users WHERE id = ?", (user_id,)).fetchone()
+        if already:
+            if already["career"] == "welfare":
+                raise TradeError("You already collected Welfare today. You can't work a shift on the same day!")
+            raise TradeError("You already worked (or started) today's shift. Come back tomorrow!")
+        if u and u["last_bonus"] == today:
+            raise TradeError("You already used today's daily slot. Come back tomorrow!")
+        car = db.execute("SELECT xp FROM user_careers WHERE user_id = ? AND career = ?", (user_id, career)).fetchone()
+        xp = int(car["xp"]) if car else 0
+        rank_info, _ = jobs.rank_for_xp(career, xp)
+        if career == "quant":
+            st = jobs.new_quant_state(rank_info["rank"], now_ts=time.time())
+        elif career == "doctor":
+            st = jobs.new_doctor_state(rank_info["rank"])
+        else:
+            st = jobs.new_swe_state(rank_info["rank"])
+        db.execute("UPDATE users SET last_bonus = ? WHERE id = ?", (today, user_id))
+        cur = db.execute(
+            "INSERT INTO job_shifts (user_id, career, shift_date, status, started_at, ends_at, state) "
+            "VALUES (?, ?, ?, 'active', ?, ?, ?)",
+            (user_id, career, today, now_s, ends_s, json.dumps(st)),
+        )
+        db.execute("COMMIT")
+        return cur.lastrowid
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+
+
+def finish_job_shift(db, user_id):
+    """Finish the user's currently active job shift and pay out."""
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        row = db.execute(
+            "SELECT * FROM job_shifts WHERE user_id = ? AND status = 'active' ORDER BY id DESC LIMIT 1", (user_id,)
+        ).fetchone()
+        if row is None:
+            raise TradeError("You don't have an active shift to finish.")
+        res = _finish_job_shift_tx(db, row)
+        db.execute("COMMIT")
+        return res
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+
+
+@app.route("/jobs")
+@login_required
+def jobs_page():
+    db = get_db()
+    settle_due_jobs(db)
+    uid = g.user["id"]
+    today = date.today().isoformat()
+    today_shift = db.execute(
+        "SELECT * FROM job_shifts WHERE user_id = ? AND shift_date = ? LIMIT 1", (uid, today)
+    ).fetchone()
+    active_shift = db.execute(
+        "SELECT * FROM job_shifts WHERE user_id = ? AND status = 'active' ORDER BY id DESC LIMIT 1", (uid,)
+    ).fetchone()
+    can_work_today = (today_shift is None) and (g.user["last_bonus"] != today)
+
+    car_rows = {r["career"]: r for r in db.execute("SELECT * FROM user_careers WHERE user_id = ?", (uid,))}
+    career_cards = []
+    for key in jobs.CAREER_ORDER:
+        meta = jobs.CAREERS[key]
+        row = car_rows.get(key)
+        xp = int(row["xp"]) if row else 0
+        cur_r, nxt_r = jobs.rank_for_xp(key, xp)
+        pct = 100 if nxt_r is None else min(100, int(100 * (xp - cur_r["min_xp"]) / max(1, nxt_r["min_xp"] - cur_r["min_xp"])))
+        career_cards.append({
+            **meta,
+            "xp": xp,
+            "total_shifts": int(row["total_shifts"]) if row else 0,
+            "clean_shifts": int(row["clean_shifts"]) if row else 0,
+            "firings": int(row["firings"]) if row else 0,
+            "total_earned": float(row["total_earned"]) if row else 0.0,
+            "cur_rank": cur_r,
+            "next_rank": nxt_r,
+            "pct": pct,
+        })
+
+    active_payload = None
+    if active_shift is not None:
+        now_dt = datetime.now()
+        elapsed = max(0.0, (now_dt - parse_dt(active_shift["started_at"])).total_seconds())
+        dur = jobs.CAREERS[active_shift["career"]]["duration_sec"]
+        rem = max(0.0, dur - elapsed)
+        st = json.loads(active_shift["state"] or "{}")
+        # Strip answer and internal prompt history from quant payload sent to browser
+        safe_st = dict(st)
+        if active_shift["career"] == "quant":
+            safe_st.pop("seen_prompts", None)
+            if "current" in safe_st:
+                safe_st["current"] = {k: v for k, v in safe_st["current"].items() if k != "answer"}
+        car_xp = int(car_rows[active_shift["career"]]["xp"]) if active_shift["career"] in car_rows else 0
+        cur_r, _ = jobs.rank_for_xp(active_shift["career"], car_xp)
+        active_payload = {
+            "id": active_shift["id"], "career": active_shift["career"],
+            "meta": jobs.CAREERS[active_shift["career"]], "rank": cur_r,
+            "elapsed": round(elapsed, 2), "remaining": round(rem, 2), "duration": dur,
+            "state": safe_st,
+        }
+
+    recent_shifts = db.execute(
+        "SELECT * FROM job_shifts WHERE user_id = ? AND status = 'done' ORDER BY id DESC LIMIT 12", (uid,)
+    ).fetchall()
+
+    # Public Company Directory: every player's highest-paying / active career, rank, salary, shifts & earnings
+    all_careers = db.execute(
+        "SELECT uc.*, u.username, u.profile_avatar, u.profile_title, u.profile_name_color "
+        "FROM user_careers uc JOIN users u ON u.id = uc.user_id WHERE u.held = 0"
+    ).fetchall()
+    by_user = {}
+    for r in all_careers:
+        cur_r, _ = jobs.rank_for_xp(r["career"], int(r["xp"]))
+        entry = by_user.get(r["user_id"])
+        rec = {
+            "username": r["username"],
+            "avatar_key": r["profile_avatar"] or "",
+            "name_color": name_color_class(r["profile_name_color"]),
+            "title": title_info(r["profile_title"])[0],
+            "title_color": title_info(r["profile_title"])[1],
+            "career_key": r["career"],
+            "career_name": jobs.CAREERS[r["career"]]["name"],
+            "career_emoji": jobs.CAREERS[r["career"]]["emoji"],
+            "rank_num": cur_r["rank"],
+            "rank_title": cur_r["title"],
+            "xp": int(r["xp"]),
+            "salary": float(cur_r["pay"]),
+            "total_shifts": int(r["total_shifts"]),
+            "total_earned": float(r["total_earned"]),
+            "is_me": r["user_id"] == uid,
+        }
+        if entry is None:
+            by_user[r["user_id"]] = rec
+        else:
+            entry["total_shifts"] += rec["total_shifts"]
+            entry["total_earned"] = round(entry["total_earned"] + rec["total_earned"], 2)
+            # Highlight the career with the highest rank/salary
+            if (rec["salary"], rec["rank_num"], rec["xp"]) > (entry["salary"], entry["rank_num"], entry["xp"]):
+                rec["total_shifts"] = entry["total_shifts"]
+                rec["total_earned"] = entry["total_earned"]
+                by_user[r["user_id"]] = rec
+    directory = sorted(by_user.values(), key=lambda x: (-x["salary"], -x["rank_num"], -x["total_earned"]))
+
+    quant_pledged = bool(g.user["quant_pledged"]) if "quant_pledged" in g.user.keys() else False
+    return render_template(
+        "jobs.html", careers=career_cards, active_shift=active_payload, today_shift=today_shift,
+        can_work_today=can_work_today, recent_shifts=recent_shifts, directory=directory,
+        quant_pledged=quant_pledged,
+        WELFARE_AMOUNT=jobs.WELFARE_AMOUNT, DOCTOR_TREATMENTS=jobs.DOCTOR_TREATMENTS,
+        SWE_PING_MINUTES=jobs.SWE_PING_MINUTES,
+    )
+
+
+@app.post("/jobs/welfare")
+@login_required
+def jobs_welfare():
+    before = g.user["balance"]
+    if claim_welfare(get_db(), g.user["id"]):
+        flash(f"Collected your Ⓜ{jobs.WELFARE_AMOUNT:.0f} welfare check. (No shift allowed today!)", "success")
+        session["celebrate"] = {"kind": "bonus", "from": before}
+    else:
+        flash("You already used today's job / welfare slot. Come back tomorrow.", "error")
+    return redirect(url_for("jobs_page"))
+
+
+@app.post("/jobs/start")
+@login_required
+def jobs_start():
+    db = get_db()
+    career = (request.form.get("career") or "").strip().lower()
+    need_pledge_save = False
+    if career == "quant":
+        pledged = bool(g.user["quant_pledged"]) if "quant_pledged" in g.user.keys() else False
+        if not pledged:
+            if request.form.get("pledge") != "1":
+                flash("Please check the no-calculator honor pledge before your first Quant shift.", "error")
+                return redirect(url_for("jobs_page"))
+            need_pledge_save = True
+    try:
+        start_job_shift(db, g.user["id"], career)
+        if need_pledge_save:
+            db.execute("UPDATE users SET quant_pledged = 1 WHERE id = ?", (g.user["id"],))
+            db.commit()
+        flash(f"Clocked in for {jobs.CAREERS[career]['name']}!", "success")
+    except TradeError as e:
+        flash(str(e), "error")
+    return redirect(url_for("jobs_page"))
+
+
+@app.post("/jobs/tab-blur")
+@login_required
+def jobs_tab_blur():
+    """Silently record when a player switches away from the tab during an active Quant/Doctor shift (admin audit)."""
+    db = get_db()
+    row = db.execute(
+        "SELECT id FROM job_shifts WHERE user_id = ? AND status = 'active' AND career IN ('quant', 'doctor') "
+        "ORDER BY id DESC LIMIT 1", (g.user["id"],)
+    ).fetchone()
+    if row:
+        db.execute("UPDATE job_shifts SET tab_leaves = tab_leaves + 1 WHERE id = ?", (row["id"],))
+        db.commit()
+    return jsonify(ok=True)
+
+
+@app.post("/jobs/action")
+@login_required
+def jobs_action():
+    db = get_db()
+    uid = g.user["id"]
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        row = db.execute(
+            "SELECT * FROM job_shifts WHERE user_id = ? AND status = 'active' ORDER BY id DESC LIMIT 1", (uid,)
+        ).fetchone()
+        if row is None:
+            db.execute("ROLLBACK")
+            return jsonify(ok=False, error="No active shift."), 400
+        now_dt = datetime.now()
+        elapsed = max(0.0, (now_dt - parse_dt(row["started_at"])).total_seconds())
+        dur = jobs.CAREERS[row["career"]]["duration_sec"]
+        if elapsed > dur + 3.0:
+            res = _finish_job_shift_tx(db, row, elapsed_sec=float(dur))
+            db.execute("COMMIT")
+            bal = db.execute("SELECT balance FROM users WHERE id = ?", (uid,)).fetchone()["balance"]
+            return jsonify(ok=True, finished=True, result=res, balance=bal)
+
+        state = json.loads(row["state"] or "{}")
+        career = row["career"]
+        extra = {}
+        if career == "quant":
+            ans = request.form.get("answer", "")
+            skip = request.form.get("skip") == "1"
+            g_res = jobs.grade_quant_answer(state, ans, now_ts=time.time(), skip=skip)
+            extra = {
+                "outcome": g_res["outcome"], "correct": g_res["correct"], "expected": g_res["expected"],
+                "fast": g_res["is_fast"], "attempt": g_res["attempt"],
+                "fast_solves": state.get("fast_solves", 0),
+                "score": g_res["eff_score"], "wrong": state["wrong"], "streak": state["streak"],
+                "next_prompt": {k: v for k, v in state["current"].items() if k != "answer"},
+            }
+        elif career == "doctor":
+            pid = request.form.get("patient_id", type=int) or 0
+            treat = (request.form.get("treatment") or "").strip().lower()
+            ok, msg = jobs.treat_doctor_patient(state, pid, treat, elapsed)
+            extra = {
+                "treated": ok, "message": msg, "saved": state["saved"],
+                "code_blues": state["code_blues"], "patients": state["patients"],
+            }
+        elif career == "swe":
+            pidx = request.form.get("ping_index", type=int)
+            typed = request.form.get("text", "")
+            if pidx is None:
+                db.execute("ROLLBACK")
+                return jsonify(ok=False, error="Missing ping index."), 400
+            ok, msg = jobs.submit_swe_ping(state, pidx, typed, elapsed)
+            extra = {"answered": ok, "message": msg, "completed": state["completed"], "pings": state["pings"]}
+        else:
+            db.execute("ROLLBACK")
+            return jsonify(ok=False, error="Invalid career."), 400
+
+        db.execute("UPDATE job_shifts SET state = ? WHERE id = ?", (json.dumps(state), row["id"]))
+        # Auto-finish shifts early as soon as their completion/termination metric is reached!
+        auto_done = False
+        res = None
+        if career == "quant":
+            rank_info = jobs.CAREERS["quant"]["ranks"][max(0, min(4, int(state.get("rank", 1)) - 1))]
+            if jobs.quant_max_reached(state, rank_info):
+                res = _finish_job_shift_tx(db, db.execute("SELECT * FROM job_shifts WHERE id = ?", (row["id"],)).fetchone(), elapsed)
+                auto_done = True
+        elif career == "doctor" and jobs.doctor_shift_done(state):
+            res = _finish_job_shift_tx(db, db.execute("SELECT * FROM job_shifts WHERE id = ?", (row["id"],)).fetchone(), elapsed)
+            auto_done = True
+        elif career == "swe" and state["completed"] >= len(state["pings"]):
+            res = _finish_job_shift_tx(db, db.execute("SELECT * FROM job_shifts WHERE id = ?", (row["id"],)).fetchone(), elapsed)
+            auto_done = True
+        db.execute("COMMIT")
+        if auto_done and res:
+            flash(res["summary"], "error" if res["outcome"] == "fired" else "success")
+        bal = db.execute("SELECT balance FROM users WHERE id = ?", (uid,)).fetchone()["balance"]
+        return jsonify(ok=True, finished=auto_done, result=res, remaining=max(0.0, round(dur - elapsed, 1)), balance=bal, **extra)
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+
+
+@app.post("/jobs/finish")
+@login_required
+def jobs_finish():
+    wants_json = request.headers.get("X-Requested-With") == "fetch"
+    try:
+        before = g.user["balance"]
+        res = finish_job_shift(get_db(), g.user["id"])
+        bal = get_db().execute("SELECT balance FROM users WHERE id = ?", (g.user["id"],)).fetchone()["balance"]
+        if wants_json:
+            return jsonify(ok=True, finished=True, result=res, balance_from=before, balance=bal)
+        flash(res["summary"], "error" if res["outcome"] == "fired" else "success")
+    except TradeError as e:
+        if wants_json:
+            return jsonify(ok=False, error=str(e))
+        flash(str(e), "error")
+    return redirect(url_for("jobs_page"))
+
+
 @app.post("/bonus")
 @login_required
 def bonus():
-    today = date.today().isoformat()
-    db = get_db()
-    db.execute("BEGIN IMMEDIATE")
-    cur = db.execute(
-        "UPDATE users SET balance = ROUND(balance + ?, 2), last_bonus = ? "
-        "WHERE id = ? AND (last_bonus IS NULL OR last_bonus != ?)",
-        (DAILY_BONUS, today, g.user["id"], today))
-    if cur.rowcount:
-        log_activity(db, g.user["id"], "bonus", DAILY_BONUS, None, "Daily bonus")
-    db.execute("COMMIT")
-    if cur.rowcount:
-        flash(f"Claimed your daily {DAILY_BONUS:.0f} {CURRENCY}!", "success")
-        session["celebrate"] = {"kind": "bonus", "from": g.user["balance"]}
+    """Backwards-compatible alias for Collect Welfare (Ⓜ50, consumes today's single job/welfare slot)."""
+    before = g.user["balance"]
+    if claim_welfare(get_db(), g.user["id"]):
+        flash(f"Claimed your daily {jobs.WELFARE_AMOUNT:.0f} {CURRENCY} welfare check!", "success")
+        session["celebrate"] = {"kind": "bonus", "from": before}
     else:
-        flash("You already claimed today's bonus. Come back tomorrow.", "error")
+        flash("You already claimed today's bonus or worked a shift. Come back tomorrow.", "error")
     return redirect(referrer_or(url_for("index")))
 
 
@@ -9123,9 +9616,14 @@ def admin():
     default_close = (datetime.now() + timedelta(days=7)).strftime("%Y-%m-%dT%H:%M")
     review_counts = {r["status"]: r["n"] for r in db.execute(
         "SELECT status, COUNT(*) AS n FROM user_risk WHERE status IN ('held', 'flagged') GROUP BY status")}
+    job_tab_logs = db.execute(
+        "SELECT js.*, u.username FROM job_shifts js JOIN users u ON u.id = js.user_id "
+        "WHERE js.career IN ('quant', 'doctor') AND js.tab_leaves > 0 "
+        "ORDER BY js.id DESC LIMIT 30"
+    ).fetchall()
     return render_template("admin.html", markets=markets, settled=settled, users=users, uv=user_view,
                            proposals=proposals, default_close=default_close, review_counts=review_counts,
-                           announcement=get_setting(db, "announcement"))
+                           job_tab_logs=job_tab_logs, announcement=get_setting(db, "announcement"))
 
 
 def read_market_form(f):
@@ -9882,6 +10380,8 @@ def delete_account(db, user_id):
         for l in db.execute("SELECT * FROM loans WHERE status = 'offered' AND (lender_id = ? OR borrower_id = ?)",
                             (user_id, user_id)).fetchall():
             close_loan_offer(db, l, "cancelled", "Loan offer cancelled (account deleted)")
+        db.execute("DELETE FROM user_careers WHERE user_id = ?", (user_id,))
+        db.execute("DELETE FROM job_shifts WHERE user_id = ?", (user_id,))
         db.execute("DELETE FROM loan_auto_rules WHERE user_id = ?", (user_id,))
         db.execute("DELETE FROM user_weekly_awards WHERE user_id = ?", (user_id,))
         db.execute("DELETE FROM loan_requests WHERE borrower_id = ?", (user_id,))

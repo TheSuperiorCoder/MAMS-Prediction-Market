@@ -204,4 +204,28 @@
     {% if uv.page < uv.pages %}· <a href="{{ url_for('admin', q=uv.q or None, filter=uv.filter or None, upage=uv.page + 1) }}#users">Next →</a>{% endif %}</p>
   {% else %}<p class="muted">No users match.</p>{% endif %}
 </div>
+
+<div class="card" id="job-integrity">
+  <h2>Job Integrity · Tab Switches</h2>
+  <p class="muted small">Silent log of how many times a player left the tab or lost window focus during active Quant or Doctor shifts. No automatic pay deduction — for admin review only.</p>
+  {% if job_tab_logs %}
+  <div class="table-scroll">
+  <table class="table stack-mobile">
+    <thead><tr><th>User</th><th>Career</th><th>Date</th><th>Outcome</th><th class="num">Paycheck</th><th class="num">Tab Leaves</th></tr></thead>
+    <tbody>
+    {% for r in job_tab_logs %}
+      <tr>
+        <td data-label="User"><a href="{{ url_for('public_profile', username=r.username) }}"><strong>{{ r.username }}</strong></a></td>
+        <td data-label="Career">{{ r.career|title }}</td>
+        <td data-label="Date">{{ r.shift_date }}</td>
+        <td data-label="Outcome" class="small">{{ r.outcome or 'active' }}</td>
+        <td class="num" data-label="Paycheck">Ⓜ{{ r.payout|money }}</td>
+        <td class="num {{ 'down' if r.tab_leaves >= 3 else 'muted' }}" data-label="Tab Leaves"><b>{{ r.tab_leaves }}</b></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% else %}<p class="muted small">No tab switches recorded during Quant or Doctor shifts.</p>{% endif %}
+</div>
 {% endblock %}
