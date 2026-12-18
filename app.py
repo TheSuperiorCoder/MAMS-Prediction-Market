@@ -12010,25 +12010,36 @@ def bracket_analytics(db, br, standings):
             champ_picks[c] = champ_picks.get(c, 0) + 1
     popular = [{"name": teams[t], "seed": t + 1, "n": n, "share": n / max(1, len(standings)),
                 "alive": t not in out_teams} for t, n in sorted(champ_picks.items(), key=lambda kv: (-kv[1], kv[0]))]
-    # projected advancement: each undecided game's likeliest winner, and the likeliest team in each slot of a game
-    # whose teams aren't known yet (the likeliest winner of the game feeding it)
-    proj = {}
-    for x in brackets.playable(games):
-        gid = x["id"]
-        if gid not in results and odds[gid]:
-            t, p = max(odds[gid].items(), key=lambda kv: (kv[1], -kv[0]))
-            proj[gid] = {"team": t, "name": teams[t], "p": p}
-    slot_proj = {}
+    # The projected bracket: real results where there are any; every other game is played out in order between the
+    # two teams projected to meet there, and its projected winner is whichever of those two is favored head to
+    # head. So each game's projection follows from the projections before it.
+    pwin, prounds = {}, [{"name": brackets.round_name(r, n_rounds), "games": []} for r in range(n_rounds)]
     for x in games:
-        if x["feed"] is None or x["bye"] is not None:
+        gid = x["id"]
+        if x["bye"] is not None:
+            pwin[gid] = x["bye"]
+            prounds[x["round"]]["games"].append({"id": gid, "bye": x["bye"], "bye_name": teams[x["bye"]]})
             continue
-        row = []
-        for f in x["feed"]:
-            known = brackets.winner_of(games[f], results)
-            t = known if known is not None else (proj[f]["team"] if f in proj else None)
-            row.append({"team": t, "name": teams[t] if t is not None else None, "projected": known is None})
-        slot_proj[x["id"]] = row
-    return {"games": game_odds, "teams": table, "win": odds, "h2h": prob, "proj": proj, "slot_proj": slot_proj, "matchups": [m for m in matchups if m["games"]],
+        if x["feed"] is None:
+            pair, guessed = list(x["teams"]), [False, False]
+        else:
+            pair, guessed = [], []
+            for f in x["feed"]:
+                real = brackets.winner_of(games[f], results)
+                pair.append(real if real is not None else pwin.get(f))
+                guessed.append(real is None)
+        a, b_team = pair
+        result = results.get(gid)
+        pa = (1.0 if result == a else 0.0) if result is not None else prob(gid, a, b_team)
+        winner = result if result is not None else (a if pa >= 0.5 else b_team)
+        pwin[gid] = winner
+        prounds[x["round"]]["games"].append({
+            "id": gid, "bye": None, "result": result, "winner": winner, "winner_name": teams[winner],
+            "known": not any(guessed), "market": markets.get(gid),
+            "slots": [{"team": t, "name": teams[t], "seed": t + 1, "projected": gs, "p": pv}
+                      for t, gs, pv in ((a, guessed[0], pa), (b_team, guessed[1], 1.0 - pa))]})
+    return {"games": game_odds, "teams": table, "win": odds, "h2h": prob, "projected": prounds,
+            "projected_champion": teams[pwin[final]], "matchups": [m for m in matchups if m["games"]],
             "popular": popular,
             "round_names": [brackets.round_name(r, n_rounds) for r in range(n_rounds)],
             "stage": stage, "decided": len(results), "playable": len(playable_ids),

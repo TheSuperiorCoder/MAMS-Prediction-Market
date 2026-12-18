@@ -30,26 +30,11 @@
     <span class="bk-seed">{{ s.seed or '' }}</span><span class="bk-name">{{ s.name or 'TBD' }}</span>{{ pct(gm, s.team, os.team) }}
   </label>
   {%- else -%}
-  {# once results are in, show who really played; your pick is marked beside it #}
+  {# once results are in, show who really played; the pick is marked beside it #}
   {%- set name = s.real_name or s.name -%}
   {%- set team = s.real if s.real is not none else s.team -%}
   <div class="bk-team {{ 'won' if is_real_winner }} {{ 'picked' if gm.pick is not none and gm.pick == team }} {{ 'muted' if s.real is none and gm.result is none and locked and s.name }}">
-    {%- set sp = an.slot_proj.get(gm.id) -%}
-    {%- if name is none and sp and sp[k].team is not none -%}
-    {#- nobody in this slot yet: show who's projected to get here -#}
-    {%- set o = sp[1 - k].team -%}
-    <span class="bk-seed">{{ sp[k].team + 1 }}</span><span class="bk-name bk-proj" title="Projected: the likeliest team to get here">{{ sp[k].name }}</span>{{ pct(gm, sp[k].team, o) }}
-    {%- else -%}
     <span class="bk-seed">{{ (team + 1) if team is not none else '' }}</span><span class="bk-name">{{ name or 'TBD' }}</span>{{ pct(gm, team, os.real if os.real is not none else os.team) }}
-    {%- endif -%}
-    {%- if is_admin and gm.id in ready and s.real is not none %}
-    <form method="post" action="{{ url_for('bracket_result', bid=br.id) }}" class="bk-admin">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-      <input type="hidden" name="game" value="{{ gm.id }}"><input type="hidden" name="team" value="{{ s.real }}">
-      <button class="btn btn-small btn-ghost" data-confirm="Everyone who picked {{ s.real_name }} gets Ⓜ{{ br.pick_reward|money }}, and this game's market pays out right away, so this can't be undone."
-        data-confirm-title="{{ s.real_name }} won this game?" data-confirm-label="Enter result">Won</button>
-    </form>
-    {%- endif %}
   </div>
   {%- endif -%}
 {%- endmacro %}
@@ -66,65 +51,61 @@
   </div>
 </div>
 
-<section class="bk-main" aria-label="The bracket">
+{# ---- 1. the current bracket: real results, then each later game between the teams projected to meet there ---- #}
+<section class="bk-main" aria-label="Current bracket and projections">
   <div class="bk-main-head">
-    <h2>{% if an.stage == 'Finished' %}Final bracket{% elif an.stage == 'Cancelled' %}The bracket (cancelled){% else %}The bracket · {{ an.stage if locked else 'open for picks' }}{% endif %}</h2>
-    <span class="muted small">{{ an.decided }} of {{ an.playable }} games decided · <span class="bk-proj">grey italics</span> = projected to advance · 📈 = projected winner</span>
+    <h2>{% if an.stage == 'Finished' %}🏆 Final bracket{% elif an.stage == 'Cancelled' %}The bracket (cancelled){% else %}Current bracket &amp; projections · {{ an.stage if locked else 'open for picks' }}{% endif %}</h2>
+    <span class="muted small">{{ an.decided }} of {{ an.playable }} games decided{% if an.stage not in ('Finished', 'Cancelled') %} · <span class="bk-proj">grey italics</span> = projected to get there · <b>bold %</b> = projected winner · projected champion: <b>{{ an.projected_champion }}</b>{% endif %}</span>
   </div>
-{% if viewing and mine and viewing.id != mine.id %}
-  <p class="small">Showing <b>{{ viewing_name }}</b>'s bracket. <a href="{{ url_for('bracket_page', bid=br.id) }}">Back to yours</a></p>
-{% elif viewing and not mine %}
-  <p class="small">Showing <b>{{ viewing_name }}</b>'s bracket.</p>
-{% endif %}
-
-{% if can_pick %}<form method="post" action="{{ url_for('bracket_save', bid=br.id) }}" data-bracket-form>
-  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">{% endif %}
-<div class="bracket-scroll">
-  <div class="bracket" style="--rounds: {{ rounds|length }}">
-    {% for rnd in rounds %}
-    <div class="bk-round">
-      <h3 class="bk-round-name">{{ rnd.name }}</h3>
-      <div class="bk-games">
-        {% for gm in rnd.games %}
-        {% if gm.bye is not none %}
-        <div class="bk-game bk-bye"><div class="bk-team"><span class="bk-seed">{{ gm.bye + 1 }}</span><span class="bk-name">{{ gm.bye_name }}</span><span class="muted small">bye</span></div></div>
-        {% else %}
-        <div class="bk-game {{ 'hit' if gm.hit }} {{ 'miss' if gm.hit == false and gm.result is not none and gm.pick is not none }}" data-game="{{ gm.id }}">
-          {{ slot(gm, 0, gm.slots[0]) }}
-          {{ slot(gm, 1, gm.slots[1]) }}
-          {% if not can_pick and gm.pick_name and (gm.result is none or gm.pick != gm.result) %}
-            <div class="bk-pick small {{ 'down' if gm.result is not none else 'muted' }}">Pick: {{ gm.pick_name }}</div>
+  <div class="bracket-scroll">
+    <div class="bracket" style="--rounds: {{ an.projected|length }}">
+      {% for rnd in an.projected %}
+      <div class="bk-round">
+        <h3 class="bk-round-name">{{ rnd.name }}</h3>
+        <div class="bk-games">
+          {% for pg in rnd.games %}
+          {% if pg.bye is not none %}
+          <div class="bk-game bk-bye"><div class="bk-team"><span class="bk-seed">{{ pg.bye + 1 }}</span><span class="bk-name">{{ pg.bye_name }}</span><span class="muted small">bye</span></div></div>
+          {% else %}
+          <div class="bk-game bk-proj-game {{ 'decided' if pg.result is not none }}" data-game="{{ pg.id }}">
+            {% for sl in pg.slots %}
+            <div class="bk-team {{ 'won' if pg.result is not none and pg.result == sl.team }} {{ 'lost' if pg.result is not none and pg.result != sl.team }}">
+              <span class="bk-seed">{{ sl.seed }}</span>
+              <span class="bk-name {{ 'bk-proj' if sl.projected }}" {% if sl.projected %}title="Projected to get here"{% endif %}>{{ sl.name }}</span>
+              {%- if pg.result is none %}<span class="bk-pct {{ 'fav' if sl.team == pg.winner }}" title="Chance to win this game against the team shown">{{ pctfmt(sl.p) }}</span>{% endif %}
+              {%- if is_admin and pg.id in ready and not sl.projected %}
+              <form method="post" action="{{ url_for('bracket_result', bid=br.id) }}" class="bk-admin">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <input type="hidden" name="game" value="{{ pg.id }}"><input type="hidden" name="team" value="{{ sl.team }}">
+                <button class="btn btn-small btn-ghost" data-confirm="Everyone who picked {{ sl.name }} gets Ⓜ{{ br.pick_reward|money }}, and this game's market pays out right away, so this can't be undone."
+                  data-confirm-title="{{ sl.name }} won this game?" data-confirm-label="Enter result">Won</button>
+              </form>
+              {%- endif %}
+            </div>
+            {% endfor %}
+            {% if pg.result is none %}
+            <div class="bk-projline small">📈 {{ 'Favorite' if pg.known else 'Projected winner' }}: <b>{{ pg.winner_name }}</b></div>
+            {% endif %}
+            {% if pg.market %}<a class="bk-market small" href="{{ url_for('market', mid=pg.market.id) }}">{% if pg.market.status == 'resolved' %}Market settled{% else %}Bet on this game →{% endif %}</a>{% endif %}
+            {% if is_admin and pg.id in undoable %}
+            <form method="post" action="{{ url_for('bracket_undo', bid=br.id) }}" class="bk-admin">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="game" value="{{ pg.id }}">
+              <button class="btn btn-small btn-ghost" data-confirm="The rewards this result paid are taken back."
+                data-confirm-title="Undo {{ pg.winner_name }}'s win?" data-confirm-label="Undo result">Undo</button>
+            </form>
+            {% endif %}
+          </div>
           {% endif %}
-          {% if gm.result is none and an.proj.get(gm.id) %}{% set pj = an.proj[gm.id] %}
-            {% set gk = an.games.get(gm.id, {}) %}
-            <div class="bk-projline small" title="The likeliest winner of this game{{ '' if gk.a is defined else ', counting the games it has to win to get here' }}">📈 Projected: <b>{{ pj.name }}</b> · {{ pctfmt(pj.p) }}{% if gk.a is not defined %} overall{% endif %}</div>
-          {% endif %}
-          {{ mlink(gm) }}
-          {% if is_admin and gm.id in undoable %}
-          <form method="post" action="{{ url_for('bracket_undo', bid=br.id) }}" class="bk-admin">
-            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="game" value="{{ gm.id }}">
-            <button class="btn btn-small btn-ghost" data-confirm="The rewards this result paid are taken back."
-              data-confirm-title="Undo {{ gm.result_name }}'s win?" data-confirm-label="Undo result">Undo</button>
-          </form>
-          {% endif %}
+          {% endfor %}
         </div>
-        {% endif %}
-        {% endfor %}
       </div>
+      {% endfor %}
     </div>
-    {% endfor %}
   </div>
-</div>
-{% if can_pick %}
-  <div class="bracket-save">
-    <button class="btn">{{ 'Save changes' if mine else ('Enter bracket' ~ (' (Ⓜ' ~ (br.entry_fee|money) ~ ')' if br.entry_fee else '')) }}</button>
-    <span class="muted small" data-bracket-progress></span>
-  </div>
-</form>
-<script type="application/json" id="bracket-data">{{ data|tojson }}</script>
-{% endif %}
+  <p class="muted small">Win chances blend the seeds with how many brackets picked each team. Each game's projected winner is the favorite of the two teams projected to meet in it.</p>
 </section>
 
+{# ---- 2. analytics ---- #}
 <section class="card bracket-status" aria-label="Where the bracket stands">
   <div class="bks-top">
     <div class="bks-stage">
@@ -207,7 +188,6 @@
   </section>
 </div>
 
-
 <div class="card bracket-head">
   <div class="bracket-head-stats">
     {% if not locked %}<div><span class="muted small">Picks lock</span><b>{{ br.locks_at|when }}</b></div>{% endif %}
@@ -234,7 +214,6 @@
   {% endif %}
 </div>
 
-
 <div class="card" id="standings">
   <h2>Standings <span class="muted small">{{ standings|length }} bracket{{ '' if standings|length == 1 else 's' }}</span></h2>
   {% if standings %}
@@ -248,7 +227,7 @@
     {% for e in standings %}{% set ea = an.entry.get(e.id, {}) %}
       <tr {% if mine and e.id == mine.id %}class="me"{% endif %}>
         <td>{{ loop.index }}</td>
-        <td>{% if locked or (mine and e.id == mine.id) %}<a href="{{ url_for('bracket_page', bid=br.id, entry=e.id) }}">{{ e.username }}</a>{% else %}{{ e.username }}{% endif %}</td>
+        <td>{% if locked or (mine and e.id == mine.id) %}<a href="{{ url_for('bracket_page', bid=br.id, entry=e.id) }}#picks">{{ e.username }}</a>{% else %}{{ e.username }}{% endif %}</td>
         <td class="num">{{ e.correct }}</td><td class="num">{{ e.points }}</td>
         {% if locked %}<td class="num">{{ ea.max }}</td>
           <td class="{{ '' if ea.champ_alive else 'muted' }}">{% if ea.champ %}{% if ea.champ_alive %}{{ ea.champ }}{% else %}<s>{{ ea.champ }}</s>{% endif %}{% else %}—{% endif %}</td>{% endif %}
@@ -262,5 +241,53 @@
   {% if not locked %}<p class="muted small">Picks stay hidden until the bracket locks.</p>{% endif %}
   {% else %}<p class="muted">No brackets entered yet.</p>{% endif %}
 </div>
+
+{# ---- 3. the player's own picks (or, once locked, anyone's from the standings) ---- #}
+<section class="bk-picks" id="picks" aria-label="Picks">
+  <div class="bk-main-head">
+    <h2>{% if viewing and (not mine or viewing.id != mine.id) %}{{ viewing_name }}'s picks{% elif can_pick %}{{ 'Your picks' if mine else 'Fill in your bracket' }}{% else %}Your picks{% endif %}</h2>
+    {% if viewing and mine and viewing.id != mine.id %}<a class="small" href="{{ url_for('bracket_page', bid=br.id) }}#picks">Back to yours</a>{% endif %}
+  </div>
+  {% if viewing or can_pick %}
+  {% if can_pick %}<form method="post" action="{{ url_for('bracket_save', bid=br.id) }}" data-bracket-form>
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">{% endif %}
+  <div class="bracket-scroll">
+    <div class="bracket" style="--rounds: {{ rounds|length }}">
+      {% for rnd in rounds %}
+      <div class="bk-round">
+        <h3 class="bk-round-name">{{ rnd.name }}</h3>
+        <div class="bk-games">
+          {% for gm in rnd.games %}
+          {% if gm.bye is not none %}
+          <div class="bk-game bk-bye"><div class="bk-team"><span class="bk-seed">{{ gm.bye + 1 }}</span><span class="bk-name">{{ gm.bye_name }}</span><span class="muted small">bye</span></div></div>
+          {% else %}
+          <div class="bk-game {{ 'hit' if gm.hit }} {{ 'miss' if gm.hit == false and gm.result is not none and gm.pick is not none }}" data-game="{{ gm.id }}">
+            {{ slot(gm, 0, gm.slots[0]) }}
+            {{ slot(gm, 1, gm.slots[1]) }}
+            {% if not can_pick and gm.pick_name and (gm.result is none or gm.pick != gm.result) %}
+              <div class="bk-pick small {{ 'down' if gm.result is not none else 'muted' }}">Pick: {{ gm.pick_name }}</div>
+            {% endif %}
+          </div>
+          {% endif %}
+          {% endfor %}
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+  {% if can_pick %}
+    <div class="bracket-save">
+      <button class="btn">{{ 'Save changes' if mine else ('Enter bracket' ~ (' (Ⓜ' ~ (br.entry_fee|money) ~ ')' if br.entry_fee else '')) }}</button>
+      <span class="muted small" data-bracket-progress></span>
+    </div>
+  </form>
+  <script type="application/json" id="bracket-data">{{ data|tojson }}</script>
+  {% endif %}
+  {% elif not user %}
+    <p class="muted"><a href="{{ url_for('login', next=request.path) }}">Log in</a> to fill in a bracket.</p>
+  {% else %}
+    <p class="muted">You didn't fill in this bracket.{% if standings %} Click a name in the standings to see their picks.{% endif %}</p>
+  {% endif %}
+</section>
 
 {% endblock %}

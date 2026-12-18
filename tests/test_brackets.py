@@ -261,12 +261,12 @@ def test_pages_permissions_and_hidden_picks(env):
     env.get("/logout")
     login(env, "bob")
     peek = env.get(f"/brackets/{bid}?entry={alice_entry}").get_data(as_text=True)
-    assert "Showing <b>alice</b>" not in peek  # nobody sees picks before the lock
+    assert "alice's picks" not in peek  # nobody sees picks before the lock
     db = appmod.connect()
     lock(db, bid)
     db.close()
     peek = env.get(f"/brackets/{bid}?entry={alice_entry}").get_data(as_text=True)
-    assert "Showing <b>alice</b>" in peek and "data-bracket-form" not in peek
+    assert "alice's picks" in peek and "data-bracket-form" not in peek
 
     env.get("/logout")
     login(env, "boss")
@@ -536,19 +536,35 @@ def test_bracket_comes_first_with_projected_advancement(env):
     make_user("viewer")
     db = appmod.connect()
     bid = new_bracket(db, admin, teams=("Lions", "Tigers", "Bears", "Wolves"))
-    appmod.save_bracket_picks(db, alice, bid, {0: 0, 1: 1, 2: 0})
+    appmod.save_bracket_picks(db, alice, bid, {0: 3, 1: 2, 2: 3})  # alice backs the underdogs
     lock(db, bid)
     db.close()
-    login(env, "viewer")  # no bracket of their own: the final's slots are filled with the projected teams
+    login(env, "viewer")
     page = env.get(f"/brackets/{bid}").get_data(as_text=True)
-    assert page.index('class="bracket-scroll"') < page.index("bracket-status") < page.index("Most likely to win")
-    assert page.count("📈 Projected:") == 3
-    final = page[page.index('data-game="2"'):]
-    assert 'bk-name bk-proj' in final and "Lions" in final and "Tigers" in final
-    # once a semifinal is decided, its winner is real and only the other slot is projected
+    # order: current bracket with projections, then analytics, then picks
+    top = page.index("Current bracket &amp; projections")
+    assert top < page.index("bracket-status") < page.index("Most likely to win") < page.index('id="standings"') < page.index('id="picks"')
+    assert "You didn't fill in this bracket" in page
     db = appmod.connect()
-    appmod.set_bracket_result(db, bid, 0, 3, admin)  # Wolves
+    br = db.execute("SELECT * FROM brackets WHERE id = ?", (bid,)).fetchone()
+    an = appmod.bracket_analytics(db, br, appmod.bracket_standings(db, bid))
+    db.close()
+    rounds = an["projected"]
+    semis, final = rounds[0]["games"], rounds[1]["games"][0]
+    # the final is projected between the two projected semifinal winners, and its projected winner is one of them
+    assert [s_["team"] for s_ in final["slots"]] == [semis[0]["winner"], semis[1]["winner"]]
+    assert all(s_["projected"] for s_ in final["slots"])
+    assert final["winner"] in (semis[0]["winner"], semis[1]["winner"])
+    assert final["slots"][0]["p"] + final["slots"][1]["p"] == pytest.approx(1.0)
+    assert an["projected_champion"] == ["Lions", "Tigers", "Bears", "Wolves"][final["winner"]]
+    # once a semifinal is in, its winner is real in the final and only the other slot is projected
+    db = appmod.connect()
+    appmod.set_bracket_result(db, bid, 0, 3, admin)  # Wolves upset Lions
     db.close()
     page = env.get(f"/brackets/{bid}").get_data(as_text=True)
-    final = page[page.index('data-game="2"'):page.index('data-game="2"') + 1500]
-    assert final.count("bk-name bk-proj") == 1 and "Wolves" in final
+    top_bracket = page[page.index("Current bracket &amp; projections"):page.index("bracket-status")]
+    fin = top_bracket[top_bracket.index('data-game="2"'):]
+    assert "Wolves" in fin and fin.count('class="bk-name bk-proj"') == 1
+    # viewing alice's picks puts them in the picks section at the bottom
+    page = env.get(f"/brackets/{bid}?entry=1").get_data(as_text=True)
+    assert page.index("alice's picks") > page.index('id="standings"')

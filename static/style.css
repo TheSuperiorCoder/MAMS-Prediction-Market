@@ -1790,3 +1790,6 @@ tr.me td { background: color-mix(in srgb, var(--brand) 8%, transparent); }
 .bk-proj { font-style: italic; color: var(--muted); }
 .bk-projline { padding: 4px 10px 6px; border-top: 1px dashed var(--line); color: var(--muted); }
 .bk-projline b { color: var(--ink); }
+.bk-picks { margin: 18px 0; }
+.bk-proj-game .bk-team.lost { color: var(--faint); }
+.bk-proj-game .bk-team.lost .bk-name { text-decoration: line-through; }
