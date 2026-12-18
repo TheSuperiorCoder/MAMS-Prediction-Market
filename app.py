@@ -3933,6 +3933,7 @@ def inject_globals():
         promo = {"progress": black_friday_progress(get_db(), g.user) if g.user else None}
     return {"csrf_token": csrf_token, "user": g.user, "can_bonus": can_bonus, "has_active_shift": has_active_shift,
             "pending_proposals": pending,
+            "stale_code": stale_code_notice() if g.user and g.user["is_admin"] else None,
             "promo": promo, "BLACK_FRIDAY_BONUS": BLACK_FRIDAY_BONUS, "PROMO_MIN_BET": PROMO_MIN_BET,
             "loan_alerts": loan_alerts,
             "SCHOOL_TZ": os.environ.get("TZ", "America/New_York"),
@@ -4119,6 +4120,41 @@ def _asset_version():
 
 
 ASSET_VERSION = _asset_version()
+
+
+def git_commit():
+    """The commit the files on disk are at (short hash), read straight from .git; '' if it can't be read."""
+    git = os.path.join(BASE_DIR, ".git")
+    try:
+        with open(os.path.join(git, "HEAD")) as f:
+            head = f.read().strip()
+        if not head.startswith("ref: "):
+            return head[:7]
+        ref = head[5:]
+        if os.path.exists(os.path.join(git, ref)):
+            with open(os.path.join(git, ref)) as f:
+                return f.read().strip()[:7]
+        with open(os.path.join(git, "packed-refs")) as f:
+            for line in f:
+                if line.strip().endswith(" " + ref):
+                    return line.split()[0][:7]
+    except OSError:
+        pass
+    return ""
+
+
+# The commit this process started on. After a `git pull` the files on disk move ahead, but the running web app keeps
+# the old code until it's reloaded; admins get a banner saying so (stale_code_notice).
+RUNNING_COMMIT = git_commit()
+_disk_commit = {"at": 0.0, "value": RUNNING_COMMIT}
+
+
+def stale_code_notice():
+    """(running, on disk) when the files on disk are newer than the running code, else None. Checked every 30 s."""
+    if time.time() - _disk_commit["at"] > 30:
+        _disk_commit.update(at=time.time(), value=git_commit())
+    disk = _disk_commit["value"]
+    return (RUNNING_COMMIT, disk) if RUNNING_COMMIT and disk and disk != RUNNING_COMMIT else None
 # cached by the service worker when it installs, so the offline page has its styles and icon
 PRECACHE_ASSETS = ["style.css", "app.js", "icons/icon-192.png", "icons/favicon-32.png"]
 
@@ -12154,6 +12190,19 @@ def error_page(e):
     elif e.code == 413:
         log_event("too_large", detail=f"{request.method} {request.path}")
     return render_template("error.html", error=e, reference=g.get("request_id")), e.code
+
+
+def _preload_templates():
+    """Compile every template now. A running web app then keeps serving the templates it started with, so a
+    `git pull` without a reload can't pair new templates with old code (which breaks pages). Reload to update."""
+    for name in app.jinja_env.list_templates():
+        try:
+            app.jinja_env.get_template(name)
+        except Exception:
+            logging.exception("could not compile template %s", name)
+
+
+_preload_templates()
 
 
 if __name__ == "__main__":

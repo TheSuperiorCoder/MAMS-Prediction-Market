@@ -281,3 +281,18 @@ def test_employment_is_shown_near_the_top_of_both_profile_pages(env):
     login(env, "viewer")
     page = env.get("/u/worker").get_data(as_text=True)
     assert "Attending Physician" in page and "Work today's shift →" not in page
+
+
+def test_admins_are_told_when_the_server_runs_older_code_than_the_files(env, monkeypatch):
+    db = appmod.connect()
+    uid = make_user("boss")
+    db.execute("UPDATE users SET is_admin = 1 WHERE id = ?", (uid,))
+    db.commit()
+    db.close()
+    login(env, "boss")
+    assert "still running old code" not in env.get("/").get_data(as_text=True)
+    monkeypatch.setattr(appmod, "RUNNING_COMMIT", "0000000")
+    monkeypatch.setattr(appmod, "_disk_commit", {"at": 0.0, "value": ""})
+    page = env.get("/").get_data(as_text=True)
+    if appmod.git_commit():  # only when the tests run from a git checkout
+        assert "still running old code" in page and "0000000" in page

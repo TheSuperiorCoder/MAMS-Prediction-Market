@@ -1765,3 +1765,4 @@ tr.me td { background: color-mix(in srgb, var(--brand) 8%, transparent); }
 .bk-leader-rank { font-weight: 800; color: var(--muted); text-align: center; }
 .bk-leader-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
 .bk-leader-score, .bk-leader-win { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.stale-code-banner { background: color-mix(in srgb, var(--no) 18%, var(--surface)); }

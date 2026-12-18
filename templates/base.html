@@ -125,6 +125,7 @@
   {%- elif pr.new %}Today only: make a market, or bet Ⓜ{{ PROMO_MIN_BET|int }}+ on any market, for a one-time <b>Ⓜ{{ BLACK_FRIDAY_BONUS|int }} bonus</b>. Bets must still be held at midnight; a proposed market counts once an admin approves it.
   {%- else %}Today only: make a market, or bet Ⓜ{{ PROMO_MIN_BET|int }}+ on two different markets ({{ pr.bets }}/2 so far), for a one-time <b>Ⓜ{{ BLACK_FRIDAY_BONUS|int }} bonus</b>. Bets must still be held at midnight; a proposed market counts once an admin approves it.
   {%- endif %}</span></div></div>{% endif %}
+{% if stale_code %}<div class="announcement stale-code-banner" role="alert"><div class="wrap"><span class="ann-tag">Admins</span><span>The site is still running old code ({{ stale_code[0] }}); the files on the server are at {{ stale_code[1] }}. Click <b>Reload</b> on PythonAnywhere's Web tab to switch to it.</span></div></div>{% endif %}
 {% if lottery_banner %}<div class="announcement lottery-banner" role="status"><div class="wrap"><span class="ann-tag">Jackpot</span><span>{{ lottery_banner }} <a href="{{ url_for('lottery') }}#last-week">View draw →</a></span></div></div>{% endif %}
 {% if big_win_banner %}<div class="announcement big-win-banner" role="status"><div class="wrap"><span class="ann-tag">Big win</span><span>{{ big_win_banner }} <a href="{{ url_for('casino_page') }}">Casino →</a></span></div></div>{% endif %}
 {% if announcement %}<div class="announcement" role="status"><div class="wrap"><span class="ann-tag">Notice</span><span>{{ announcement }}</span></div></div>{% endif %}
