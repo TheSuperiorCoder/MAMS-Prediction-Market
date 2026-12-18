@@ -65,16 +65,8 @@
       {# Portfolio (also the Cash button), Activity and Propose are in the account menu #}
       {% if user %}
         <a href="{{ url_for('jobs_page') }}" {% if request.endpoint == 'jobs_page' %}class="active" aria-current="page"{% endif %}>Jobs{% if has_active_shift %} <span class="badge" title="Active job shift">●</span>{% elif can_bonus %} <span class="badge" title="Daily shift or welfare ready">1</span>{% endif %}</a>
-        <a href="{{ url_for('loans') }}" {% if request.endpoint in ('loans', 'my_credit', 'user_credit', 'loan_borrowers') %}class="active" aria-current="page"{% endif %}>Loans{% if loan_alerts %} <span class="badge" title="Loan offers for you or overdue loans">{{ loan_alerts }}</span>{% endif %}</a>
         {% if user.is_admin %}<a href="{{ url_for('admin') }}" {% if request.endpoint in ('admin', 'admin_review', 'admin_edit', 'admin_user', 'admin_log', 'admin_credit') %}class="active" aria-current="page"{% endif %}>Admin{% if pending_proposals %} <span class="badge" title="{{ pending_proposals }} proposal(s) waiting">{{ pending_proposals }}</span>{% endif %}</a>{% endif %}
       {% endif %}
-{% endmacro %}
-{% macro bonus_form(extra='') %}
-        {% if has_active_shift %}
-          <a class="bonus-btn {{ extra }}" href="{{ url_for('jobs_page') }}" title="Return to your active job shift">On shift</a>
-        {% elif can_bonus %}
-          <a class="bonus-btn {{ extra }}" href="{{ url_for('jobs_page') }}" title="Work today's shift or collect Ⓜ{{ DAILY_BONUS|int }} welfare">Jobs</a>
-        {% endif %}
 {% endmacro %}
 <header class="topbar">
   <div class="wrap topbar-inner">
@@ -84,28 +76,20 @@
     </a>
     <nav class="nav desk-only" aria-label="Main">{{ nav_links() }}<span class="nav-ink" aria-hidden="true"></span></nav>
     <div class="account">
-      {% if winter_theme_on %}
-        <button type="button" class="winter-toggle" data-winter-toggle aria-pressed="true" title="Toggle winter theme">
-          <span aria-hidden="true">❄️</span><span class="sr-only">Toggle winter theme</span>
-        </button>
-      {% endif %}
       {% if user %}
-        {{ bonus_form() }}
-        <a class="job-chip" href="{{ url_for('jobs_page') }}" title="{{ ('Your job: ' ~ my_job.title ~ ', ' ~ my_job.career) if my_job else 'Get a job: one paid shift a day' }}">
-          <span aria-hidden="true">{{ my_job.emoji if my_job else '💼' }}</span><span class="job-chip-text">{{ my_job.title if my_job else 'Get a job' }}</span>
-        </a>
         <a class="balance" href="{{ url_for('portfolio') }}" title="Your {{ CURRENCY }}" data-balance="{{ user.balance }}">
           <span class="balance-label">Cash</span><span><span class="coin">Ⓜ</span><span data-balance-value>{{ user.balance|money }}</span></span>
         </a>
         <details class="user-menu desk-only">
-          <summary class="avatar" aria-label="Account menu for {{ user.username }}">{{ avatar_icon(user_avatar_key, user.username) }}</summary>
+          <summary class="avatar" aria-label="Account menu for {{ user.username }}">{{ avatar_icon(user_avatar_key, user.username) }}{% if loan_alerts %}<span class="badge avatar-badge" title="Loan offers for you or overdue loans">{{ loan_alerts }}</span>{% endif %}</summary>
           <div class="menu-pop">
-            <div class="menu-who">Signed in as<strong class="{{ user_name_color }}">{{ user.username }}</strong>{% if user_title_label %}<div class="muted small">{{ user_title_label }}</div>{% endif %}</div>
+            <div class="menu-who">Signed in as<strong class="{{ user_name_color }}">{{ user.username }}</strong>{% if user_title_label %}<div class="muted small">{{ user_title_label }}</div>{% endif %}
+              <a class="menu-job" href="{{ url_for('jobs_page') }}">{{ (my_job.emoji ~ ' ' ~ my_job.title) if my_job else '💼 Get a job' }}</a></div>
             <a href="{{ url_for('portfolio') }}">{{ icon('portfolio') }}Portfolio</a>
             <a href="{{ url_for('balance_history') }}">{{ icon('history') }}Balance history</a>
             <a href="{{ url_for('activity') }}">{{ icon('activity') }}Activity</a>
             <a href="{{ url_for('propose') }}">{{ icon('propose') }}Propose a market</a>
-            <a href="{{ url_for('loans') }}">{{ icon('loans') }}Loans</a>
+            <a href="{{ url_for('loans') }}">{{ icon('loans') }}Loans{% if loan_alerts %} <span class="badge">{{ loan_alerts }}</span>{% endif %}</a>
             <a href="{{ url_for('account_email') }}">{{ icon('user') }}Profile</a>
             <button type="button" data-install hidden>{{ icon('install') }}Install app</button>
             <form method="post" action="{{ url_for('logout') }}">

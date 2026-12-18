@@ -34,7 +34,14 @@
   {%- set name = s.real_name or s.name -%}
   {%- set team = s.real if s.real is not none else s.team -%}
   <div class="bk-team {{ 'won' if is_real_winner }} {{ 'picked' if gm.pick is not none and gm.pick == team }} {{ 'muted' if s.real is none and gm.result is none and locked and s.name }}">
+    {%- set sp = an.slot_proj.get(gm.id) -%}
+    {%- if name is none and sp and sp[k].team is not none -%}
+    {#- nobody in this slot yet: show who's projected to get here -#}
+    {%- set o = sp[1 - k].team -%}
+    <span class="bk-seed">{{ sp[k].team + 1 }}</span><span class="bk-name bk-proj" title="Projected: the likeliest team to get here">{{ sp[k].name }}</span>{{ pct(gm, sp[k].team, o) }}
+    {%- else -%}
     <span class="bk-seed">{{ (team + 1) if team is not none else '' }}</span><span class="bk-name">{{ name or 'TBD' }}</span>{{ pct(gm, team, os.real if os.real is not none else os.team) }}
+    {%- endif -%}
     {%- if is_admin and gm.id in ready and s.real is not none %}
     <form method="post" action="{{ url_for('bracket_result', bid=br.id) }}" class="bk-admin">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -58,6 +65,65 @@
     <a class="btn btn-small btn-ghost" href="{{ url_for('brackets_page') }}">All brackets →</a>
   </div>
 </div>
+
+<section class="bk-main" aria-label="The bracket">
+  <div class="bk-main-head">
+    <h2>{% if an.stage == 'Finished' %}Final bracket{% elif an.stage == 'Cancelled' %}The bracket (cancelled){% else %}The bracket · {{ an.stage if locked else 'open for picks' }}{% endif %}</h2>
+    <span class="muted small">{{ an.decided }} of {{ an.playable }} games decided · <span class="bk-proj">grey italics</span> = projected to advance · 📈 = projected winner</span>
+  </div>
+{% if viewing and mine and viewing.id != mine.id %}
+  <p class="small">Showing <b>{{ viewing_name }}</b>'s bracket. <a href="{{ url_for('bracket_page', bid=br.id) }}">Back to yours</a></p>
+{% elif viewing and not mine %}
+  <p class="small">Showing <b>{{ viewing_name }}</b>'s bracket.</p>
+{% endif %}
+
+{% if can_pick %}<form method="post" action="{{ url_for('bracket_save', bid=br.id) }}" data-bracket-form>
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">{% endif %}
+<div class="bracket-scroll">
+  <div class="bracket" style="--rounds: {{ rounds|length }}">
+    {% for rnd in rounds %}
+    <div class="bk-round">
+      <h3 class="bk-round-name">{{ rnd.name }}</h3>
+      <div class="bk-games">
+        {% for gm in rnd.games %}
+        {% if gm.bye is not none %}
+        <div class="bk-game bk-bye"><div class="bk-team"><span class="bk-seed">{{ gm.bye + 1 }}</span><span class="bk-name">{{ gm.bye_name }}</span><span class="muted small">bye</span></div></div>
+        {% else %}
+        <div class="bk-game {{ 'hit' if gm.hit }} {{ 'miss' if gm.hit == false and gm.result is not none and gm.pick is not none }}" data-game="{{ gm.id }}">
+          {{ slot(gm, 0, gm.slots[0]) }}
+          {{ slot(gm, 1, gm.slots[1]) }}
+          {% if not can_pick and gm.pick_name and (gm.result is none or gm.pick != gm.result) %}
+            <div class="bk-pick small {{ 'down' if gm.result is not none else 'muted' }}">Pick: {{ gm.pick_name }}</div>
+          {% endif %}
+          {% if gm.result is none and an.proj.get(gm.id) %}{% set pj = an.proj[gm.id] %}
+            {% set gk = an.games.get(gm.id, {}) %}
+            <div class="bk-projline small" title="The likeliest winner of this game{{ '' if gk.a is defined else ', counting the games it has to win to get here' }}">📈 Projected: <b>{{ pj.name }}</b> · {{ pctfmt(pj.p) }}{% if gk.a is not defined %} overall{% endif %}</div>
+          {% endif %}
+          {{ mlink(gm) }}
+          {% if is_admin and gm.id in undoable %}
+          <form method="post" action="{{ url_for('bracket_undo', bid=br.id) }}" class="bk-admin">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="game" value="{{ gm.id }}">
+            <button class="btn btn-small btn-ghost" data-confirm="The rewards this result paid are taken back."
+              data-confirm-title="Undo {{ gm.result_name }}'s win?" data-confirm-label="Undo result">Undo</button>
+          </form>
+          {% endif %}
+        </div>
+        {% endif %}
+        {% endfor %}
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+</div>
+{% if can_pick %}
+  <div class="bracket-save">
+    <button class="btn">{{ 'Save changes' if mine else ('Enter bracket' ~ (' (Ⓜ' ~ (br.entry_fee|money) ~ ')' if br.entry_fee else '')) }}</button>
+    <span class="muted small" data-bracket-progress></span>
+  </div>
+</form>
+<script type="application/json" id="bracket-data">{{ data|tojson }}</script>
+{% endif %}
+</section>
 
 <section class="card bracket-status" aria-label="Where the bracket stands">
   <div class="bks-top">
@@ -87,7 +153,7 @@
     </div>
     {% endfor %}
   </div>
-  {% if an.upcoming|length > 8 %}<p class="muted small">+ {{ an.upcoming|length - 8 }} more games below.</p>{% endif %}
+  {% if an.upcoming|length > 8 %}<p class="muted small">+ {{ an.upcoming|length - 8 }} more games in the bracket above.</p>{% endif %}
   <p class="muted small">Win chances blend the seeds with how many brackets picked each team to win that game: the more brackets pick a team, the more the crowd counts.</p>
   {% endif %}
 </section>
@@ -168,54 +234,6 @@
   {% endif %}
 </div>
 
-{% if viewing and mine and viewing.id != mine.id %}
-  <p class="small">Showing <b>{{ viewing_name }}</b>'s bracket. <a href="{{ url_for('bracket_page', bid=br.id) }}">Back to yours</a></p>
-{% elif viewing and not mine %}
-  <p class="small">Showing <b>{{ viewing_name }}</b>'s bracket.</p>
-{% endif %}
-
-{% if can_pick %}<form method="post" action="{{ url_for('bracket_save', bid=br.id) }}" data-bracket-form>
-  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">{% endif %}
-<div class="bracket-scroll">
-  <div class="bracket" style="--rounds: {{ rounds|length }}">
-    {% for rnd in rounds %}
-    <div class="bk-round">
-      <h3 class="bk-round-name">{{ rnd.name }}</h3>
-      <div class="bk-games">
-        {% for gm in rnd.games %}
-        {% if gm.bye is not none %}
-        <div class="bk-game bk-bye"><div class="bk-team"><span class="bk-seed">{{ gm.bye + 1 }}</span><span class="bk-name">{{ gm.bye_name }}</span><span class="muted small">bye</span></div></div>
-        {% else %}
-        <div class="bk-game {{ 'hit' if gm.hit }} {{ 'miss' if gm.hit == false and gm.result is not none and gm.pick is not none }}" data-game="{{ gm.id }}">
-          {{ slot(gm, 0, gm.slots[0]) }}
-          {{ slot(gm, 1, gm.slots[1]) }}
-          {% if not can_pick and gm.pick_name and (gm.result is none or gm.pick != gm.result) %}
-            <div class="bk-pick small {{ 'down' if gm.result is not none else 'muted' }}">Pick: {{ gm.pick_name }}</div>
-          {% endif %}
-          {{ mlink(gm) }}
-          {% if is_admin and gm.id in undoable %}
-          <form method="post" action="{{ url_for('bracket_undo', bid=br.id) }}" class="bk-admin">
-            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="game" value="{{ gm.id }}">
-            <button class="btn btn-small btn-ghost" data-confirm="The rewards this result paid are taken back."
-              data-confirm-title="Undo {{ gm.result_name }}'s win?" data-confirm-label="Undo result">Undo</button>
-          </form>
-          {% endif %}
-        </div>
-        {% endif %}
-        {% endfor %}
-      </div>
-    </div>
-    {% endfor %}
-  </div>
-</div>
-{% if can_pick %}
-  <div class="bracket-save">
-    <button class="btn">{{ 'Save changes' if mine else ('Enter bracket' ~ (' (Ⓜ' ~ (br.entry_fee|money) ~ ')' if br.entry_fee else '')) }}</button>
-    <span class="muted small" data-bracket-progress></span>
-  </div>
-</form>
-<script type="application/json" id="bracket-data">{{ data|tojson }}</script>
-{% endif %}
 
 <div class="card" id="standings">
   <h2>Standings <span class="muted small">{{ standings|length }} bracket{{ '' if standings|length == 1 else 's' }}</span></h2>

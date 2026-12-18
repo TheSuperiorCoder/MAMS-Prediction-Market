@@ -298,7 +298,7 @@ def test_admins_are_told_when_the_server_runs_older_code_than_the_files(env, mon
         assert "still running old code" in page and "0000000" in page
 
 
-def test_job_badge_in_the_top_bar_and_on_profile_and_portfolio(env):
+def test_job_title_in_the_account_menu_and_on_profile_and_portfolio(env):
     uid = make_user("worker")
     login(env, "worker")
     assert "Get a job" in env.get("/").get_data(as_text=True)
@@ -308,7 +308,7 @@ def test_job_badge_in_the_top_bar_and_on_profile_and_portfolio(env):
     db.commit()
     db.close()
     home = env.get("/").get_data(as_text=True)
-    assert 'class="job-chip"' in home and "L5 Senior SWE" in home
+    assert 'class="menu-job"' in home and "L5 Senior SWE" in home   # in the account menu
     assert "Employment" in env.get("/portfolio").get_data(as_text=True)
     prof = env.get("/u/worker").get_data(as_text=True)
     assert 'class="profile-job"' in prof and "Earned from jobs" in prof
@@ -320,3 +320,14 @@ def test_version_page_and_footer_stamp(env):
     info = r.get_json()
     assert info["assets"] == appmod.ASSET_VERSION and "code_folder" not in info
     assert "Version " in env.get("/how-it-works").get_data(as_text=True)
+
+
+def test_top_bar_is_decluttered(env):
+    make_user("worker")
+    login(env, "worker")
+    home = env.get("/").get_data(as_text=True)
+    bar = home[home.index('<header class="topbar">'):home.index("</header>")]
+    nav = bar[bar.index('<nav class="nav desk-only"'):bar.index("</nav>")]
+    assert ">Jobs" in nav and ">Loans" not in nav
+    assert "job-chip" not in bar and "bonus-btn" not in bar and "data-winter-toggle " not in bar
+    assert "Get a job" in bar and ">Loans" in bar   # both now in the account menu

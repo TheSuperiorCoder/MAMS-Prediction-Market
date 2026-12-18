@@ -484,7 +484,7 @@ def test_match_markets_start_at_the_bracket_odds_until_someone_bets(env):
     db.close()
 
 
-def test_analytics_sit_right_under_the_status(env):
+def test_analytics_sit_right_under_the_bracket_and_status(env):
     admin = make_user("admin", is_admin=1)
     alice = make_user("alice")
     db = appmod.connect()
@@ -495,8 +495,8 @@ def test_analytics_sit_right_under_the_status(env):
     page = env.get(f"/brackets/{bid}").get_data(as_text=True)
     status, champs, bracket = (page.index("bracket-status"), page.index("Most likely to win"),
                                page.index('class="bracket-scroll"'))
-    assert status < champs < bracket
-    assert page.index('class="bk-leader') < bracket
+    assert bracket < status < champs              # the bracket first, then status and analytics
+    assert champs < page.index('class="bk-leader')
 
 
 def test_every_matchup_shows_odds_and_every_bracket_links_to_analytics(env):
@@ -528,3 +528,27 @@ def test_every_matchup_shows_odds_and_every_bracket_links_to_analytics(env):
     t2 = env.get(f"/brackets/{done}/analytics").get_data(as_text=True)
     assert "Finished" in t2 and "🏆 Y" in t2
     assert env.get("/brackets/9999/analytics").status_code == 404
+
+
+def test_bracket_comes_first_with_projected_advancement(env):
+    admin = make_user("admin", is_admin=1)
+    alice = make_user("alice")
+    make_user("viewer")
+    db = appmod.connect()
+    bid = new_bracket(db, admin, teams=("Lions", "Tigers", "Bears", "Wolves"))
+    appmod.save_bracket_picks(db, alice, bid, {0: 0, 1: 1, 2: 0})
+    lock(db, bid)
+    db.close()
+    login(env, "viewer")  # no bracket of their own: the final's slots are filled with the projected teams
+    page = env.get(f"/brackets/{bid}").get_data(as_text=True)
+    assert page.index('class="bracket-scroll"') < page.index("bracket-status") < page.index("Most likely to win")
+    assert page.count("📈 Projected:") == 3
+    final = page[page.index('data-game="2"'):]
+    assert 'bk-name bk-proj' in final and "Lions" in final and "Tigers" in final
+    # once a semifinal is decided, its winner is real and only the other slot is projected
+    db = appmod.connect()
+    appmod.set_bracket_result(db, bid, 0, 3, admin)  # Wolves
+    db.close()
+    page = env.get(f"/brackets/{bid}").get_data(as_text=True)
+    final = page[page.index('data-game="2"'):page.index('data-game="2"') + 1500]
+    assert final.count("bk-name bk-proj") == 1 and "Wolves" in final

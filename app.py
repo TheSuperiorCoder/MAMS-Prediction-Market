@@ -12010,7 +12010,25 @@ def bracket_analytics(db, br, standings):
             champ_picks[c] = champ_picks.get(c, 0) + 1
     popular = [{"name": teams[t], "seed": t + 1, "n": n, "share": n / max(1, len(standings)),
                 "alive": t not in out_teams} for t, n in sorted(champ_picks.items(), key=lambda kv: (-kv[1], kv[0]))]
-    return {"games": game_odds, "teams": table, "win": odds, "h2h": prob, "matchups": [m for m in matchups if m["games"]],
+    # projected advancement: each undecided game's likeliest winner, and the likeliest team in each slot of a game
+    # whose teams aren't known yet (the likeliest winner of the game feeding it)
+    proj = {}
+    for x in brackets.playable(games):
+        gid = x["id"]
+        if gid not in results and odds[gid]:
+            t, p = max(odds[gid].items(), key=lambda kv: (kv[1], -kv[0]))
+            proj[gid] = {"team": t, "name": teams[t], "p": p}
+    slot_proj = {}
+    for x in games:
+        if x["feed"] is None or x["bye"] is not None:
+            continue
+        row = []
+        for f in x["feed"]:
+            known = brackets.winner_of(games[f], results)
+            t = known if known is not None else (proj[f]["team"] if f in proj else None)
+            row.append({"team": t, "name": teams[t] if t is not None else None, "projected": known is None})
+        slot_proj[x["id"]] = row
+    return {"games": game_odds, "teams": table, "win": odds, "h2h": prob, "proj": proj, "slot_proj": slot_proj, "matchups": [m for m in matchups if m["games"]],
             "popular": popular,
             "round_names": [brackets.round_name(r, n_rounds) for r in range(n_rounds)],
             "stage": stage, "decided": len(results), "playable": len(playable_ids),

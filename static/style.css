@@ -1780,3 +1780,13 @@ tr.me td { background: color-mix(in srgb, var(--brand) 8%, transparent); }
 .profile-job { margin: 2px 0 0; font-size: 1rem; }
 .build-stamp { margin-top: 6px; }
 @media (max-width: 640px) { .job-chip-text { max-width: 9em; overflow: hidden; text-overflow: ellipsis; } }
+.user-menu summary.avatar { position: relative; }
+.avatar-badge { position: absolute; top: -4px; right: -6px; font-size: .65rem; }
+.menu-job { display: inline-block; margin-top: 6px; padding: 2px 9px; border-radius: 99px; font-size: .8rem; font-weight: 700;
+  text-decoration: none; color: var(--ink); background: color-mix(in srgb, var(--brand) 14%, var(--surface)); }
+.bk-main { margin-bottom: 16px; }
+.bk-main-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; margin-bottom: 8px; }
+.bk-main-head h2 { margin: 0; }
+.bk-proj { font-style: italic; color: var(--muted); }
+.bk-projline { padding: 4px 10px 6px; border-top: 1px dashed var(--line); color: var(--muted); }
+.bk-projline b { color: var(--ink); }
