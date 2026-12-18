@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import random
 import re
 import secrets
 import sqlite3
@@ -123,6 +124,10 @@ LOTTERY_BASE_PRICE = 100.0         # the lowest a ticket ever costs
 LOTTERY_POT_PRICE_RATE = 1 / 250   # ...or 0.4% of the pot, whichever is more (a full set of 336 then costs more than
                                    # the pot, so tickets stay a gamble rather than a sure thing)
 LOTTERY_HOLD_PRICE_RATE = 0.03     # +3% of that per ticket already held this week
+# Players worth less than LOTTERY_DISCOUNT_BELOW pay LOTTERY_DISCOUNT_RATE of the price (half). The pot only gets
+# what they pay, so the discount doesn't create money; the ticket still wins full prizes.
+LOTTERY_DISCOUNT_BELOW = 1000.0
+LOTTERY_DISCOUNT_RATE = 0.5
 LOTTERY_SELLBACK_SHARE = 0.5       # an open ticket sells back for (and counts in net worth at) half what it cost
 # Prizes come only out of the pot (ticket sales, fees with nobody else to go to, rollovers): no money is created.
 # Each winning tier gets this share of the pot, split equally among its winning tickets; a tier nobody wins rolls
@@ -379,7 +384,9 @@ NEW_COLUMNS = {
                 ("line_step", "REAL"), ("line_min", "REAL"), ("line_max", "REAL"),
                 # line_anchor: the opening line; line_pressure: Over stakes minus Under stakes of the open bets.
                 # The line is always line_for_pressure(): anchor plus a bell-curve-damped move (see there).
-                ("line_anchor", "REAL"), ("line_pressure", "REAL NOT NULL DEFAULT 0")],
+                ("line_anchor", "REAL"), ("line_pressure", "REAL NOT NULL DEFAULT 0"),
+                # a bracket game's "who wins" market (see ensure_bracket_markets): outcome 0 is the game's first team
+                ("bracket_id", "INTEGER"), ("bracket_game", "INTEGER")],
     "proposals": [("rules_source", "TEXT NOT NULL DEFAULT ''"), ("rules_otherwise", "TEXT NOT NULL DEFAULT ''"),
                   ("ou_line", "REAL"), ("ou_unit", "TEXT NOT NULL DEFAULT ''"),
                   ("fee", "REAL NOT NULL DEFAULT 0"),  # creation fee paid, refunded on withdrawal
@@ -620,17 +627,25 @@ def ensure_open_lottery_draw(db, starting_pot=None):
     return db.execute("SELECT * FROM lottery_draws WHERE id = ?", (cur.lastrowid,)).fetchone()
 
 
-def lottery_ticket_price(pot, held):
-    """What the next ticket costs someone who already holds `held` tickets this week, with `pot` in the pot."""
+def lottery_ticket_price(pot, held, rate=1.0):
+    """What the next ticket costs someone who already holds `held` tickets this week, with `pot` in the pot.
+    `rate` is what share of the price they pay (see lottery_price_rate)."""
     base = max(LOTTERY_BASE_PRICE, float(pot) * LOTTERY_POT_PRICE_RATE)
-    return cents(base * (1 + LOTTERY_HOLD_PRICE_RATE * held))
+    return cents(base * (1 + LOTTERY_HOLD_PRICE_RATE * held) * rate)
 
 
-def lottery_price_schedule(pot, held, count):
+def lottery_price_rate(db, user_id):
+    """The share of the ticket price this player pays: LOTTERY_DISCOUNT_RATE if they're worth under
+    LOTTERY_DISCOUNT_BELOW, else all of it."""
+    worth = net_worths(db).get(user_id)
+    return LOTTERY_DISCOUNT_RATE if worth is not None and worth < LOTTERY_DISCOUNT_BELOW - EPS else 1.0
+
+
+def lottery_price_schedule(pot, held, count, rate=1.0):
     """Prices of the next `count` tickets, one after another (each sale adds to the pot and to what's held)."""
     prices, pot = [], float(pot)
     for i in range(max(0, count)):
-        p = lottery_ticket_price(pot, held + i)
+        p = lottery_ticket_price(pot, held + i, rate)
         prices.append(p)
         pot += p
     return prices
@@ -3509,6 +3524,7 @@ def _run_housekeeping(db):
     set_missing_tax_marks(db)
     settle_due_lottery(db)
     settle_due_jobs(db)
+    ensure_all_bracket_markets(db)
 
 
 @app.before_request
@@ -6695,7 +6711,7 @@ def buy_lottery_tickets(db, user_id, count):
         if count > len(available):
             raise TradeError(f"Only {len(available)} ticket{'s' if len(available) != 1 else ''} left for this week's draw.")
 
-        prices = lottery_price_schedule(draw["pot"], mine, count)
+        prices = lottery_price_schedule(draw["pot"], mine, count, lottery_price_rate(db, user_id))
         total_cost = cents(sum(prices))
         cash = db.execute("SELECT balance FROM users WHERE id = ?", (user_id,)).fetchone()["balance"]
         if cash + EPS < total_cost:
@@ -7139,9 +7155,10 @@ def lottery():
     max_buy_now = 0
     price_schedule = []
     tax_gain = tax_due = 0.0
+    price_rate = lottery_price_rate(db, g.user["id"]) if g.user else 1.0
     if g.user:
         user_room = max(0, LOTTERY_MAX_PER_USER - len(my_tickets))
-        schedule = lottery_price_schedule(draw["pot"], len(my_tickets), min(remaining, user_room))
+        schedule = lottery_price_schedule(draw["pot"], len(my_tickets), min(remaining, user_room), price_rate)
         spent = cash_room = 0
         for p in schedule:
             if spent + p > my_own_cash + EPS:
@@ -7167,7 +7184,10 @@ def lottery():
         past_draws=past_draws,
         admin_tickets=admin_tickets,
         fmt_code=format_lottery_code,
-        next_price=lottery_ticket_price(draw["pot"], len(my_tickets)),
+        next_price=lottery_ticket_price(draw["pot"], len(my_tickets), price_rate),
+        price_rate=price_rate,
+        LOTTERY_DISCOUNT_BELOW=LOTTERY_DISCOUNT_BELOW,
+        LOTTERY_DISCOUNT_RATE=LOTTERY_DISCOUNT_RATE,
         price_schedule=price_schedule,
         sellback=lottery_sellback,
         my_sellback_total=cents(sum(lottery_sellback(t["price"]) for t in my_tickets)),
@@ -11546,7 +11566,7 @@ def _rescore_entries(db, br, games, results):
         db.execute("UPDATE bracket_entries SET correct = ?, points = ? WHERE id = ?", (correct, points, e["id"]))
 
 
-def set_bracket_result(db, bracket_id, gid, team):
+def set_bracket_result(db, bracket_id, gid, team, resolver=None):
     """Record game gid's winner, pay everyone who picked it, and finish the bracket after the final.
     Returns (number of correct pickers, whether the bracket just finished)."""
     db.execute("BEGIN IMMEDIATE")
@@ -11578,6 +11598,8 @@ def set_bracket_result(db, bracket_id, gid, team):
     except Exception:
         db.execute("ROLLBACK")
         raise
+    _settle_bracket_market(db, bracket_id, gid, team, resolver)
+    ensure_bracket_markets(db, bracket_id)
     return winners, finished
 
 
@@ -11605,6 +11627,10 @@ def undo_bracket_result(db, bracket_id, gid):
         games, results = bracket_games(br), bracket_results(br)
         if not brackets.undoable(games, results, gid):
             raise TradeError("Undo the later game's result first.")
+        mk = bracket_markets(db, bracket_id).get(gid)
+        if mk is not None and mk["status"] == "resolved":
+            raise TradeError("This game's “who wins” market has already paid out, so its result can't be taken back.")
+        nxt = brackets.next_game(games, gid)
         team = results.pop(gid)
         db.execute("UPDATE brackets SET results = ? WHERE id = ?", (json.dumps(results), bracket_id))
         for e in db.execute("SELECT id, user_id, picks, earned FROM bracket_entries WHERE bracket_id = ?",
@@ -11618,6 +11644,14 @@ def undo_bracket_result(db, bracket_id, gid):
     except Exception:
         db.execute("ROLLBACK")
         raise
+    markets = bracket_markets(db, bracket_id)
+    if mk is not None and mk["status"] == "open":  # take back the proposed result and reopen betting
+        if mk["proposed_outcome_id"] is not None:
+            retract_result(db, mk["id"])
+        db.execute("UPDATE markets SET closes_at = ? WHERE id = ?", (_bracket_market_closes(), mk["id"]))
+    # the next game's matchup is unknown again: its market is void
+    if nxt is not None and nxt in markets and markets[nxt]["status"] == "open":
+        cancel_market(db, markets[nxt]["id"])
 
 
 def cancel_bracket(db, bracket_id):
@@ -11635,6 +11669,211 @@ def cancel_bracket(db, bracket_id):
     except Exception:
         db.execute("ROLLBACK")
         raise
+    for mk in bracket_markets(db, bracket_id).values():
+        if mk["status"] == "open":
+            cancel_market(db, mk["id"])
+
+
+# ---------------------------------------------------------------- bracket "who wins" markets & odds
+# Every game whose two teams are known gets a market with the two teams as its outcomes (outcome 0 is the game's
+# first team), opened automatically: first-round games when the bracket is made, later ones as results come in.
+# It opens at the seed odds (brackets.seed_prob) and charges no entry fee. Entering the game's result closes it and
+# proposes that winner, so it pays out after the usual challenge window; undoing the result takes the proposal
+# back. If a matchup stops being real (an earlier result was undone, or the bracket was cancelled) its market is
+# cancelled and every bet refunded. While a game's market is open its price is that game's win chance on the
+# bracket page; games further on use the seed odds.
+
+BRACKET_MARKET_DAYS = 60  # betting stays open until the result is entered; this is only a backstop
+
+
+def _bracket_market_closes():
+    return (datetime.now() + timedelta(days=BRACKET_MARKET_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def bracket_markets(db, bracket_id):
+    """{game id: market} for a bracket's match markets that weren't cancelled."""
+    return {m["bracket_game"]: m for m in db.execute(
+        "SELECT * FROM markets WHERE bracket_id = ? AND status != 'cancelled' ORDER BY id", (bracket_id,))}
+
+
+def _insert_bracket_market(db, br, gid, a, b_team, games):
+    teams = json.loads(br["teams"])
+    rnd = brackets.round_name(games[gid]["round"], brackets.round_count(len(teams)))
+    an, bn = teams[a], teams[b_team]
+    question = f"{an} vs {bn}: who wins? ({br['title']}, {rnd})"[:200]
+    desc = f"Resolves to whichever of {an} or {bn} wins their {rnd} game in the “{br['title']}” bracket."
+    src = "The result an admin enters on the bracket page."
+    otherwise = ("Betting closes when the result is entered, then it pays out after the challenge window. If the "
+                 "bracket is cancelled, or an earlier result is taken back so this matchup no longer happens, the "
+                 "market is cancelled and every bet is refunded.")
+    liq = market_b(2)
+    cur = db.execute(
+        "INSERT INTO markets (question, description, category, b, closes_at, created_by, created_at, "
+        "rules_source, rules_otherwise, bracket_id, bracket_game) VALUES (?, ?, 'Sports', ?, ?, NULL, ?, ?, ?, ?, ?)",
+        (question, desc, liq, _bracket_market_closes(), now_str(), src, otherwise, br["id"], gid))
+    mid = cur.lastrowid
+    p = min(max(brackets.seed_prob(a, b_team), 0.02), 0.98)
+    q0 = round(liq * math.log(p / (1 - p)), 2) if p > 0.5 else 0.0
+    q1 = round(liq * math.log((1 - p) / p), 2) if p < 0.5 else 0.0
+    db.execute("INSERT INTO outcomes (market_id, label, shares, position) VALUES (?, ?, ?, 0)", (mid, an, q0))
+    db.execute("INSERT INTO outcomes (market_id, label, shares, position) VALUES (?, ?, ?, 1)", (mid, bn, q1))
+    snapshot_prices(db, mid, liq)
+    return mid
+
+
+def ensure_bracket_markets(db, bracket_id):
+    """Open a market for every game of a running bracket whose two teams are known and that has none yet."""
+    br = db.execute("SELECT * FROM brackets WHERE id = ?", (bracket_id,)).fetchone()
+    if br is None or br["status"] != "open":
+        return 0
+    games, results = bracket_games(br), bracket_results(br)
+    if all(gid in bracket_markets(db, bracket_id) for gid in brackets.ready_games(games, results)):
+        return 0
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        made = 0
+        have = bracket_markets(db, bracket_id)
+        for gid in brackets.ready_games(games, results):
+            if gid not in have:
+                a, b_team = brackets.participants(games, gid, results)
+                _insert_bracket_market(db, br, gid, a, b_team, games)
+                made += 1
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return made
+
+
+def ensure_all_bracket_markets(db):
+    for r in db.execute("SELECT id FROM brackets WHERE status = 'open'").fetchall():
+        try:
+            ensure_bracket_markets(db, r["id"])
+        except sqlite3.Error:
+            logging.exception("could not open bracket markets for bracket %s", r["id"])
+
+
+def _settle_bracket_market(db, bracket_id, gid, team, resolver):
+    """After a game's result: close its market and propose the winner (it pays out after the challenge window)."""
+    mk = bracket_markets(db, bracket_id).get(gid)
+    if mk is None or mk["status"] != "open":
+        return
+    br = db.execute("SELECT * FROM brackets WHERE id = ?", (bracket_id,)).fetchone()
+    name = json.loads(br["teams"])[team]
+    oid = next((o["id"] for o in get_outcomes(db, mk["id"]) if o["label"] == name), None)
+    if oid is None:
+        return
+    db.execute("UPDATE markets SET closes_at = ? WHERE id = ?", (now_str(), mk["id"]))
+    try:
+        propose_result(db, mk["id"], oid, resolver)
+    except TradeError:
+        logging.exception("could not propose the result of bracket market %s", mk["id"])
+
+
+def bracket_prob_fn(db, br, games, results):
+    """prob(gid, a, b) for brackets.advance_odds: the open market's price for a game whose teams are known, the
+    seed odds otherwise. Also returns {game: (chance its first team wins, market)} for games with an open market."""
+    live = {}
+    for gid, mk in bracket_markets(db, br["id"]).items():
+        if mk["status"] != "open" or gid in results:
+            continue
+        outs = get_outcomes(db, mk["id"])
+        if len(outs) == 2:
+            live[gid] = (lmsr.prices([o["shares"] for o in outs], mk["b"])[0], mk)
+    pairs = {gid: brackets.participants(games, gid, results) for gid in live}
+
+    def prob(gid, a, b):
+        if gid in live:
+            x, y = pairs[gid]
+            if (a, b) == (x, y):
+                return live[gid][0]
+            if (a, b) == (y, x):
+                return 1.0 - live[gid][0]
+        return brackets.seed_prob(a, b)
+    return prob, live
+
+
+_entry_odds_cache = {}
+
+
+def bracket_entry_odds(br, games, results, standings, prob, live):
+    """{entry id: {"first", "top3"}}: each bracket's chance of finishing 1st / in the top 3, by playing the rest out
+    many times. Cached for two minutes per bracket state (it's the slowest thing on the page)."""
+    if not standings:
+        return {}
+    by_entry = sorted(standings, key=lambda e: (e["created_at"], e["id"]))  # ties go to whoever entered first
+    key = (DB_PATH, br["results"], tuple((e["id"], e["updated_at"]) for e in by_entry),
+           tuple(sorted((gid, round(v[0], 2)) for gid, v in live.items())))
+    hit = _entry_odds_cache.get(br["id"])
+    if hit and hit[0] == key and time.time() - hit[1] < 120:
+        return hit[2]
+    undecided = len([x for x in brackets.playable(games) if x["id"] not in results])
+    sims = max(200, min(2000, 1500000 // max(1, len(by_entry) * max(undecided, 1))))
+    rng = random.Random(f"{br['id']}:{br['results']}")
+    odds = brackets.entry_odds(games, results, [{"picks": brackets.parse_winners(json.loads(e["picks"]))}
+                                                for e in by_entry], rng, sims, prob)
+    out = {e["id"]: o for e, o in zip(by_entry, odds)}
+    _entry_odds_cache[br["id"]] = (key, time.time(), out)
+    return out
+
+
+def bracket_analytics(db, br, standings):
+    """What the bracket page shows around the bracket: each game's win chances and market, every team's chance of
+    getting through each round, the stage it's at, the games up next, and each entered bracket's chances."""
+    teams = json.loads(br["teams"])
+    games, results = bracket_games(br), bracket_results(br)
+    n_rounds = brackets.round_count(len(teams))
+    prob, live = bracket_prob_fn(db, br, games, results)
+    odds = brackets.advance_odds(games, results, prob)
+    markets = bracket_markets(db, br["id"])
+    out_teams = brackets.eliminated(games, results)
+    game_odds = {}
+    for x in brackets.playable(games):
+        gid = x["id"]
+        a, b_team = brackets.participants(games, gid, results)
+        info = {"market": markets.get(gid), "from_market": gid in live}
+        if a is not None and b_team is not None:
+            if gid in results:
+                pa = 1.0 if results[gid] == a else 0.0
+            else:
+                pa = live[gid][0] if gid in live else brackets.seed_prob(a, b_team)
+            info.update(a=a, b=b_team, a_name=teams[a], b_name=teams[b_team], pa=pa, pb=1.0 - pa)
+        game_odds[gid] = info
+    round_of = {x["id"]: x["round"] for x in games}
+    table = []
+    for t, name in enumerate(teams):
+        per = [0.0] * n_rounds
+        for gid, d in odds.items():
+            per[round_of[gid]] += d.get(t, 0.0)
+        table.append({"team": t, "name": name, "seed": t + 1, "rounds": per, "champ": per[-1],
+                      "alive": t not in out_teams})
+    table.sort(key=lambda r: (-r["champ"], -sum(r["rounds"]), r["team"]))
+    playable_ids = [x["id"] for x in brackets.playable(games)]
+    pending = [gid for gid in playable_ids if gid not in results]
+    final = brackets.final_id(games)
+    if br["status"] == "cancelled":
+        stage = "Cancelled"
+    elif final in results:
+        stage = "Finished"
+    else:
+        stage = brackets.round_name(min(games[gid]["round"] for gid in pending), n_rounds)
+    upcoming = [dict(game_odds[gid], id=gid, round=brackets.round_name(games[gid]["round"], n_rounds))
+                for gid in brackets.ready_games(games, results)]
+    entry = {}
+    if standings:
+        eo = bracket_entry_odds(br, games, results, standings, prob, live) if bracket_locked(br) else {}
+        for e in standings:
+            picks = brackets.parse_winners(json.loads(e["picks"]))
+            champ = picks.get(final)
+            entry[e["id"]] = dict(eo.get(e["id"], {}), max=brackets.max_correct(games, picks, results),
+                                  champ=teams[champ] if champ is not None else None,
+                                  champ_alive=champ is not None and champ not in out_teams)
+    return {"games": game_odds, "teams": table,
+            "round_names": [brackets.round_name(r, n_rounds) for r in range(n_rounds)],
+            "stage": stage, "decided": len(results), "playable": len(playable_ids),
+            "alive": len(teams) - len(out_teams), "upcoming": upcoming, "entry": entry,
+            "champion": teams[results[final]] if final in results else None,
+            "favorite": table[0] if table and table[0]["alive"] and final not in results else None}
 
 
 def bracket_view(br, picks, results, show_picks=True):
@@ -11680,7 +11919,7 @@ def featured_bracket(db, user):
     return {"b": br, "locked": bracket_locked(br), "teams": len(json.loads(br["teams"])), "entry": entry,
             "decided": len(bracket_results(br)), "playable": len(brackets.playable(games)),
             "leader": (bracket_standings(db, br["id"]) or [None])[0] if bracket_locked(br) else None,
-            "more": len(rows) - 1}
+            "more": len(rows) - 1, "an": bracket_analytics(db, br, [])}
 
 
 @app.get("/brackets")
@@ -11714,6 +11953,7 @@ def bracket_create():
     except TradeError as e:
         flash(str(e), "error")
         return redirect(url_for("brackets_page") + "#new")
+    ensure_bracket_markets(db, bid)
     br = db.execute("SELECT * FROM brackets WHERE id = ?", (bid,)).fetchone()
     log_audit("bracket.create", "bracket", bid, br["title"],
               f"{len(json.loads(br['teams']))} teams · Ⓜ{reward:,.2f}/pick · prizes Ⓜ{prizes[0]:,.2f}/"
@@ -11756,7 +11996,7 @@ def bracket_page(bid):
         ready=set(brackets.ready_games(games, results)) if is_admin and br["status"] == "open" else set(),
         undoable={gid for gid in results if brackets.undoable(games, results, gid)} if is_admin and br["status"] == "open" else set(),
         playable=len(brackets.playable(games)), decided=len(results),
-        prizes=[br["prize1"], br["prize2"], br["prize3"]])
+        prizes=[br["prize1"], br["prize2"], br["prize3"]], an=bracket_analytics(db, br, standings))
 
 
 @app.post("/brackets/<int:bid>/picks")
@@ -11782,7 +12022,7 @@ def bracket_result(bid):
     db = get_db()
     try:
         gid, team = int(request.form.get("game", "")), int(request.form.get("team", ""))
-        winners, finished = set_bracket_result(db, bid, gid, team)
+        winners, finished = set_bracket_result(db, bid, gid, team, g.user["id"])
     except ValueError:
         flash("Pick a game and a winner.", "error")
         return redirect(url_for("bracket_page", bid=bid))

@@ -52,6 +52,8 @@
     <h2>Buy tickets <span class="muted small">next one Ⓜ{{ next_price|money }}</span></h2>
     <p class="muted small">A ticket costs Ⓜ{{ LOTTERY_BASE_PRICE|int }} or {{ '%g'|format(LOTTERY_POT_PRICE_RATE * 100) }}% of the pot,
       whichever is more, plus {{ '%g'|format(LOTTERY_HOLD_PRICE_RATE * 100) }}% for every ticket you already hold this week.</p>
+    <p class="muted small">Players worth under Ⓜ{{ LOTTERY_DISCOUNT_BELOW|money }} pay {{ (LOTTERY_DISCOUNT_RATE * 100)|int }}% of the price.</p>
+    {% if user and price_rate < 1 %}<p class="small up"><b>You get the discount:</b> your net worth is under Ⓜ{{ LOTTERY_DISCOUNT_BELOW|money }}, so you pay {{ (price_rate * 100)|int }}% of the full price.</p>{% endif %}
     {% if not user %}
       <p class="muted">Log in to buy weekly lottery tickets.</p>
       <a class="btn" href="{{ url_for('login', next=url_for('lottery')) }}">Log in</a>

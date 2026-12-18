@@ -1,19 +1,35 @@
 {% extends "base.html" %}
 {% block title %}{{ br.title }} · Brackets · MAMS Prediction Market{% endblock %}
+{% macro pct(gm, t) -%}
+  {%- set go = an.games.get(gm.id) -%}
+  {%- if go and gm.result is none and t is not none and go.a is defined -%}
+    {%- set p = go.pa if t == go.a else (go.pb if t == go.b else none) -%}
+    {%- if p is not none %}<span class="bk-pct {{ 'fav' if p >= 0.5 }}" title="{{ 'Market price' if go.from_market else 'From seeds' }}">{{ (p * 100)|round|int }}%</span>{% endif -%}
+  {%- endif -%}
+{%- endmacro %}
+{% macro mlink(gm) -%}
+  {%- set go = an.games.get(gm.id) -%}
+  {%- if go and go.market -%}
+  {%- set mk = go.market -%}
+  <a class="bk-market small" href="{{ url_for('market', mid=mk.id) }}">
+    {%- if mk.status == 'resolved' %}Market settled{% elif mk.proposed_outcome_id %}Market paying out{% else %}Bet on this game →{% endif -%}
+  </a>
+  {%- endif -%}
+{%- endmacro %}
 {% macro slot(gm, k, s) -%}
   {%- set is_real_winner = gm.result is not none and s.real is not none and gm.result == s.real -%}
   {%- if can_pick -%}
   <label class="bk-team">
     <input type="radio" name="g{{ gm.id }}" data-k="{{ k }}" value="{{ s.team if s.team is not none else '' }}"
       {{ 'checked' if gm.pick is not none and gm.pick == s.team }} {{ 'disabled' if s.team is none }}>
-    <span class="bk-seed">{{ s.seed or '' }}</span><span class="bk-name">{{ s.name or 'TBD' }}</span>
+    <span class="bk-seed">{{ s.seed or '' }}</span><span class="bk-name">{{ s.name or 'TBD' }}</span>{{ pct(gm, s.team) }}
   </label>
   {%- else -%}
   {# once results are in, show who really played; your pick is marked beside it #}
   {%- set name = s.real_name or s.name -%}
   {%- set team = s.real if s.real is not none else s.team -%}
   <div class="bk-team {{ 'won' if is_real_winner }} {{ 'picked' if gm.pick is not none and gm.pick == team }} {{ 'muted' if s.real is none and gm.result is none and locked and s.name }}">
-    <span class="bk-seed">{{ (team + 1) if team is not none else '' }}</span><span class="bk-name">{{ name or 'TBD' }}</span>
+    <span class="bk-seed">{{ (team + 1) if team is not none else '' }}</span><span class="bk-name">{{ name or 'TBD' }}</span>{{ pct(gm, team) }}
     {%- if is_admin and gm.id in ready and s.real is not none %}
     <form method="post" action="{{ url_for('bracket_result', bid=br.id) }}" class="bk-admin">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -25,6 +41,9 @@
   </div>
   {%- endif -%}
 {%- endmacro %}
+{% macro pctfmt(x) -%}
+  {%- if x is none or x is not defined %}—{% elif x >= 0.995 %}{{ '100%' if x >= 0.9995 else '>99%' }}{% elif x < 0.005 %}{{ '0%' if x == 0 else '<1%' }}{% else %}{{ (x * 100)|round|int }}%{% endif -%}
+{%- endmacro %}
 {% block content %}
 <div class="page-head">
   <div>
@@ -34,12 +53,42 @@
   <a class="btn btn-small btn-ghost" href="{{ url_for('brackets_page') }}">All brackets →</a>
 </div>
 
+<section class="card bracket-status" aria-label="Where the bracket stands">
+  <div class="bks-top">
+    <div class="bks-stage">
+      <span class="muted small">{{ 'Now' if an.stage not in ('Finished', 'Cancelled') else 'Status' }}</span>
+      <b>{% if an.stage == 'Finished' %}Finished{% if an.champion %} · 🏆 {{ an.champion }}{% endif %}
+        {%- elif an.stage == 'Cancelled' %}Cancelled
+        {%- elif not locked %}Open for picks · locks {{ br.locks_at|until }}
+        {%- else %}{{ an.stage }}{% endif %}</b>
+    </div>
+    <div><span class="muted small">Games decided</span><b>{{ an.decided }} / {{ an.playable }}</b></div>
+    <div><span class="muted small">Teams still alive</span><b>{{ an.alive }} / {{ teams|length }}</b></div>
+    {% if an.favorite %}<div><span class="muted small">Favorite</span><b>{{ an.favorite.name }} · {{ (an.favorite.champ * 100)|round(1) }}%</b></div>{% endif %}
+    {% if locked and standings and standings[0].correct %}<div><span class="muted small">Leading bracket</span><b>{{ standings[0].username }} · {{ standings[0].correct }} right</b></div>{% endif %}
+  </div>
+  <div class="bks-bar" role="progressbar" aria-valuemin="0" aria-valuemax="{{ an.playable }}" aria-valuenow="{{ an.decided }}"><span style="width: {{ (100 * an.decided / an.playable) if an.playable else 0 }}%"></span></div>
+  {% if an.upcoming and br.status == 'open' %}
+  <h3 class="bks-h">Up next</h3>
+  <div class="bks-next">
+    {% for u in an.upcoming[:8] %}
+    <div class="bks-match">
+      <div class="bks-match-top"><span class="muted small">{{ u.round }}</span>
+        {% if u.market %}<a class="small" href="{{ url_for('market', mid=u.market.id) }}">{{ 'Paying out' if u.market.proposed_outcome_id else 'Bet →' }}</a>{% endif %}</div>
+      <div class="bks-row"><span>{{ u.a + 1 }} {{ u.a_name }}</span><b>{{ (u.pa * 100)|round|int }}%</b></div>
+      <div class="bks-odds"><span style="width: {{ u.pa * 100 }}%"></span></div>
+      <div class="bks-row"><span>{{ u.b + 1 }} {{ u.b_name }}</span><b>{{ (u.pb * 100)|round|int }}%</b></div>
+    </div>
+    {% endfor %}
+  </div>
+  {% if an.upcoming|length > 8 %}<p class="muted small">+ {{ an.upcoming|length - 8 }} more games below.</p>{% endif %}
+  <p class="muted small">Win chances come from each game's “who wins” market while it's open, and from the seeds for games further on.</p>
+  {% endif %}
+</section>
+
 <div class="card bracket-head">
   <div class="bracket-head-stats">
-    <div><span class="muted small">Status</span><b>
-      {% if br.status == 'finished' %}Finished{% elif br.status == 'cancelled' %}Cancelled
-      {% elif locked %}In progress · {{ decided }} of {{ playable }} games decided
-      {% else %}Open for picks · locks {{ br.locks_at|when }} ({{ br.locks_at|until }}){% endif %}</b></div>
+    {% if not locked %}<div><span class="muted small">Picks lock</span><b>{{ br.locks_at|when }}</b></div>{% endif %}
     <div><span class="muted small">Per correct pick</span><b>Ⓜ{{ br.pick_reward|money }}</b></div>
     <div><span class="muted small">Prizes (1st / 2nd / 3rd)</span><b>Ⓜ{{ prizes[0]|money }} / Ⓜ{{ prizes[1]|money }} / Ⓜ{{ prizes[2]|money }}</b></div>
     <div><span class="muted small">Entry</span><b>{% if br.entry_fee %}Ⓜ{{ br.entry_fee|money }}{% else %}Free{% endif %}</b></div>
@@ -87,6 +136,7 @@
           {% if not can_pick and gm.pick_name and (gm.result is none or gm.pick != gm.result) %}
             <div class="bk-pick small {{ 'down' if gm.result is not none else 'muted' }}">Pick: {{ gm.pick_name }}</div>
           {% endif %}
+          {{ mlink(gm) }}
           {% if is_admin and gm.id in undoable %}
           <form method="post" action="{{ url_for('bracket_undo', bid=br.id) }}" class="bk-admin">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="game" value="{{ gm.id }}">
@@ -114,20 +164,50 @@
 <div class="card">
   <h2>Standings <span class="muted small">{{ standings|length }} bracket{{ '' if standings|length == 1 else 's' }}</span></h2>
   {% if standings %}
-  <table class="table">
-    <thead><tr><th>#</th><th>Player</th><th class="num">Correct</th><th class="num">Points</th><th class="num">Earned</th>{% if br.status == 'finished' %}<th class="num">Prize</th>{% endif %}</tr></thead>
+  {% set show_odds = locked and br.status == 'open' %}
+  <div class="table-scroll"><table class="table">
+    <thead><tr><th>#</th><th>Player</th><th class="num">Correct</th><th class="num">Points</th>
+      {% if locked %}<th class="num" title="The most correct picks this bracket can still end with">Max</th><th>Champion pick</th>{% endif %}
+      {% if show_odds %}<th class="num" title="Chance of finishing 1st, from playing out the rest of the bracket many times">Win</th><th class="num">Top 3</th>{% endif %}
+      <th class="num">Earned</th>{% if br.status == 'finished' %}<th class="num">Prize</th>{% endif %}</tr></thead>
     <tbody>
-    {% for e in standings %}
+    {% for e in standings %}{% set ea = an.entry.get(e.id, {}) %}
       <tr {% if mine and e.id == mine.id %}class="me"{% endif %}>
         <td>{{ loop.index }}</td>
         <td>{% if locked or (mine and e.id == mine.id) %}<a href="{{ url_for('bracket_page', bid=br.id, entry=e.id) }}">{{ e.username }}</a>{% else %}{{ e.username }}{% endif %}</td>
-        <td class="num">{{ e.correct }}</td><td class="num">{{ e.points }}</td><td class="num">Ⓜ{{ e.earned|money }}</td>
+        <td class="num">{{ e.correct }}</td><td class="num">{{ e.points }}</td>
+        {% if locked %}<td class="num">{{ ea.max }}</td>
+          <td class="{{ '' if ea.champ_alive else 'muted' }}">{% if ea.champ %}{% if ea.champ_alive %}{{ ea.champ }}{% else %}<s>{{ ea.champ }}</s>{% endif %}{% else %}—{% endif %}</td>{% endif %}
+        {% if show_odds %}<td class="num">{{ pctfmt(ea.first) }}</td><td class="num">{{ pctfmt(ea.top3) }}</td>{% endif %}
+        <td class="num">Ⓜ{{ e.earned|money }}</td>
         {% if br.status == 'finished' %}<td class="num">{% if e.prize %}Ⓜ{{ e.prize|money }}{% endif %}</td>{% endif %}
       </tr>
     {% endfor %}
     </tbody>
-  </table>
+  </table></div>
   {% if not locked %}<p class="muted small">Picks stay hidden until the bracket locks.</p>{% endif %}
   {% else %}<p class="muted">No brackets entered yet.</p>{% endif %}
 </div>
+
+{% if br.status != 'cancelled' %}
+<div class="card" id="odds">
+  <h2>Most likely to win</h2>
+  <p class="muted small">Each team's chance of winning each round, with results so far counted as certain.</p>
+  {% macro odds_rows(rows) %}
+  <div class="table-scroll"><table class="table bk-odds-table">
+    <thead><tr><th>Team</th>{% for rn in an.round_names %}<th class="num">{{ 'Champion' if loop.last else rn }}</th>{% endfor %}</tr></thead>
+    <tbody>
+    {% for t in rows %}
+      <tr class="{{ '' if t.alive else 'muted' }}">
+        <td><span class="bk-seed">{{ t.seed }}</span> {% if t.alive %}{{ t.name }}{% else %}<s>{{ t.name }}</s>{% endif %}</td>
+        {% for p in t.rounds %}<td class="num">{{ pctfmt(p) }}</td>{% endfor %}
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+  {% endmacro %}
+  {{ odds_rows(an.teams[:16]) }}
+  {% if an.teams|length > 16 %}<details><summary class="small">Show the other {{ an.teams|length - 16 }} teams</summary>{{ odds_rows(an.teams[16:]) }}</details>{% endif %}
+</div>
+{% endif %}
 {% endblock %}

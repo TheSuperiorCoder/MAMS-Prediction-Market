@@ -35,8 +35,9 @@
     <h2><a href="{{ url_for('bracket_page', bid=fb.id) }}">{{ fb.title }}</a></h2>
     <p class="muted small">
       {{ bracket.teams }} teams · {{ fb.entries }} bracket{{ '' if fb.entries == 1 else 's' }} entered
-      {%- if bracket.locked %} · {{ bracket.decided }} of {{ bracket.playable }} games decided
+      {%- if bracket.locked %} · <b>{{ bracket.an.stage }}</b> · {{ bracket.decided }} of {{ bracket.playable }} games decided
         {%- if bracket.leader and bracket.leader.correct %} · leader: <b>{{ bracket.leader.username }}</b> ({{ bracket.leader.correct }} right){% endif %}{% endif %}
+      {%- if bracket.an.favorite %} · favorite: <b>{{ bracket.an.favorite.name }}</b> ({{ (bracket.an.favorite.champ * 100)|round|int }}%){% endif %}
     </p>
     <div class="bracket-feature-money">
       {% if fb.pick_reward %}<span><b>Ⓜ{{ fb.pick_reward|money }}</b> per correct pick</span>{% endif %}

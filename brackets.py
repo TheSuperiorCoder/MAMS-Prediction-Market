@@ -142,3 +142,103 @@ def parse_winners(raw):
         except (TypeError, ValueError):
             continue
     return out
+
+
+# ---------------------------------------------------------------- odds
+# prob(gid, a, b) is the chance team a beats team b if they meet in game gid. The site passes one that uses the
+# game's "who wins" market price when that market is open, and seed_prob otherwise.
+
+def seed_prob(a, b):
+    """Chance team a beats team b from seeds alone (0 = top seed), from the square roots of the seeds:
+    1 vs 2 is 59%, 1 vs 4 is 67%, 1 vs 8 is 74%, 1 vs 16 is 80%, 8 vs 9 is 51%."""
+    ra, rb = (a + 1) ** 0.5, (b + 1) ** 0.5
+    return rb / (ra + rb)
+
+
+def _seed_only(gid, a, b):
+    return seed_prob(a, b)
+
+
+def advance_odds(games, results, prob=_seed_only):
+    """{game id: {team: chance that team wins the game}}, with real results counting as certain. The final's
+    entry is each team's chance of winning the whole bracket."""
+    out = {}
+    for g in games:
+        gid = g["id"]
+        if g["bye"] is not None:
+            out[gid] = {g["bye"]: 1.0}
+            continue
+        if gid in results:
+            out[gid] = {results[gid]: 1.0}
+            continue
+        sides = ([{g["teams"][0]: 1.0}, {g["teams"][1]: 1.0}] if g["feed"] is None
+                 else [out[f] for f in g["feed"]])
+        d = {}
+        for a, pa in sides[0].items():
+            for b, pb in sides[1].items():
+                p = prob(gid, a, b)
+                d[a] = d.get(a, 0.0) + pa * pb * p
+                d[b] = d.get(b, 0.0) + pa * pb * (1.0 - p)
+        out[gid] = d
+    return out
+
+
+def simulate(games, results, rng, prob=_seed_only):
+    """One random way the rest of the bracket could go: results plus a winner for every undecided game."""
+    w = dict(results)
+    for g in games:
+        if g["bye"] is not None or g["id"] in w:
+            continue
+        a, b = participants(games, g["id"], w)
+        w[g["id"]] = a if rng.random() < prob(g["id"], a, b) else b
+    return w
+
+
+def eliminated(games, results):
+    """Teams that have lost a game."""
+    out = set()
+    for gid, team in results.items():
+        for t in participants(games, gid, results):
+            if t is not None and t != team:
+                out.add(t)
+    return out
+
+
+def max_correct(games, picks, results):
+    """The most correct picks a bracket can still end with: what it has right, plus every undecided game it picked
+    a team that's still alive for."""
+    out = eliminated(games, results)
+    correct, _ = score(games, picks, results)
+    return correct + sum(1 for g in playable(games)
+                         if g["id"] not in results and picks.get(g["id"]) is not None and picks[g["id"]] not in out)
+
+
+def entry_odds(games, results, entries, rng, sims, prob=_seed_only):
+    """For each bracket in `entries` (each {"picks": winners}, listed in tie-break order: whoever entered first
+    first), its chance of finishing 1st and of finishing top 3, by playing out the rest `sims` times."""
+    undecided = [g for g in playable(games) if g["id"] not in results]
+    base, todo = [], []
+    for e in entries:
+        c, p = score(games, e["picks"], results)
+        base.append((c, p))
+        todo.append([(g["id"], e["picks"][g["id"]], 2 ** g["round"]) for g in undecided if g["id"] in e["picks"]])
+    n = len(entries)
+    first, top3 = [0] * n, [0] * n
+    if n == 0:
+        return []
+    for _ in range(sims if undecided else 1):
+        w = simulate(games, results, rng, prob)
+        ranked = []
+        for i in range(n):
+            c, p = base[i]
+            for gid, t, wt in todo[i]:
+                if w[gid] == t:
+                    c += 1
+                    p += wt
+            ranked.append((-c, -p, i))
+        ranked.sort()
+        first[ranked[0][2]] += 1
+        for r in ranked[:3]:
+            top3[r[2]] += 1
+    total = sims if undecided else 1
+    return [{"first": first[i] / total, "top3": top3[i] / total} for i in range(n)]

@@ -115,11 +115,11 @@ def test_loan_ratio_is_5x_and_cannot_spend_borrowed_money_on_lottery(env):
     assert appmod.LOAN_CREDIT_RATIO == 5.0
     assert credit.DEFAULTS["limit_ratio"] == 5.0
     lender = make_user("lender", 1000.0)
-    borrower = make_user("borrower", 50.0)
+    borrower = make_user("borrower", 40.0)
     db = appmod.connect()
-    lid = appmod.offer_loan(db, lender, "borrower", 200.0, 0.0, 7)
+    lid = appmod.offer_loan(db, lender, "borrower", 160.0, 0.0, 7)
     appmod.accept_loan(db, lid, borrower)
-    # Borrower now has Ⓜ250 cash, owes Ⓜ200 -> only Ⓜ50 own cash -> cannot buy Ⓜ100 ticket.
+    # Borrower now has Ⓜ200 cash, owes Ⓜ160 -> only Ⓜ40 own cash -> cannot buy even a half-price Ⓜ50 ticket.
     with pytest.raises(appmod.TradeError, match="borrowed money"):
         appmod.buy_lottery_tickets(db, borrower, 1)
     db.close()
@@ -452,3 +452,23 @@ def test_income_tax_is_collected_with_the_draw_and_shown(env):
     assert db.execute("SELECT balance FROM users WHERE id = ?", (rich,)).fetchone()[0] == 12000.0 - 1100.0
     assert db.execute("SELECT tax_inflows FROM lottery_draws WHERE id = ?", (draw["id"],)).fetchone()[0] == 1100.0  # nobody else to rebate, so it all goes in
     db.close()
+
+
+def test_players_worth_under_1000_get_half_price_tickets(env):
+    poor = make_user("poor", 600.0)
+    rich = make_user("rich", 5000.0)
+    db = appmod.connect()
+    assert appmod.lottery_price_rate(db, poor) == 0.5
+    assert appmod.lottery_price_rate(db, rich) == 1.0
+    appmod.buy_lottery_tickets(db, poor, 2)
+    paid = [r[0] for r in db.execute("SELECT price FROM lottery_tickets WHERE user_id = ? ORDER BY id", (poor,))]
+    assert paid == [50.0, 51.5]                  # half of 100 and of 103
+    assert db.execute("SELECT balance FROM users WHERE id = ?", (poor,)).fetchone()[0] == pytest.approx(600 - 101.5)
+    assert appmod.ensure_open_lottery_draw(db)["pot"] == pytest.approx(101.5)  # the pot gets what was paid
+    appmod.buy_lottery_tickets(db, rich, 1)
+    assert db.execute("SELECT price FROM lottery_tickets WHERE user_id = ?", (rich,)).fetchone()[0] == pytest.approx(
+        appmod.lottery_ticket_price(101.5, 0))
+    db.close()
+    login(env, "poor")
+    page = env.get("/lottery").get_data(as_text=True)
+    assert "You get the discount" in page
