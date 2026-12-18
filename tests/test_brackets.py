@@ -149,7 +149,9 @@ def test_ranking_most_correct_then_earlier_entry(env):
     db.close()
 
 
-def test_undo_takes_back_rewards_and_cancel_refunds_fees(env):
+def test_undo_takes_back_rewards_and_cancel_refunds_fees(env, monkeypatch):
+    # a game whose market has paid out can't be undone, so test the undo itself on games without markets
+    monkeypatch.setattr(appmod, "ensure_bracket_markets", lambda db, bid: 0)
     admin = make_user("boss", is_admin=1)
     alice = make_user("alice")
     db = appmod.connect()
@@ -173,7 +175,9 @@ def test_undo_takes_back_rewards_and_cancel_refunds_fees(env):
     db.close()
 
 
-def test_undo_only_the_latest_result_in_a_path(env):
+def test_undo_only_the_latest_result_in_a_path(env, monkeypatch):
+    # a game whose market has paid out can't be undone, so test the undo itself on games without markets
+    monkeypatch.setattr(appmod, "ensure_bracket_markets", lambda db, bid: 0)
     admin = make_user("boss", is_admin=1)
     db = appmod.connect()
     bid = new_bracket(db, admin, teams="ABCDEFGH")  # games 0-3, then 4 (0 v 1), 5 (2 v 3), final 6
@@ -362,61 +366,60 @@ def test_every_known_matchup_gets_a_market_that_follows_the_results(env):
     outs = appmod.get_outcomes(db, m0["id"])
     assert [o["label"] for o in outs] == ["A", "D"]
     p = appmod.lmsr.prices([o["shares"] for o in outs], m0["b"])[0]
-    assert p == pytest.approx(brackets.seed_prob(0, 3), abs=0.001)  # opens at the seed odds
-    # betting on it moves the bracket's odds
-    br = db.execute("SELECT * FROM brackets WHERE id = ?", (bid,)).fetchone()
-    before = appmod.bracket_analytics(db, br, [])["games"][0]["pa"]
-    appmod.execute_trade(db, bettor, m0["id"], outs[1]["id"], "buy", 300.0)
-    after = appmod.bracket_analytics(db, br, [])["games"][0]
-    assert after["from_market"] and after["pa"] < before - 0.05
+    assert p == pytest.approx(brackets.seed_prob(0, 3), abs=0.001)  # no picks yet: opens at the seed odds
+    a_out, d_out = outs[0]["id"], outs[1]["id"]
+    appmod.execute_trade(db, bettor, m0["id"], d_out, "buy", 300.0)
     lock(db, bid)
 
-    # result in: the market closes with that winner proposed, and the final's market opens once both are known
-    appmod.set_bracket_result(db, bid, 0, 0, admin)
+    # result in: the market pays out at once (no challenge window); the final's market opens once both are known
+    before = balance(db, bettor)
+    appmod.set_bracket_result(db, bid, 0, 3, admin)  # D upsets A
     m0 = db.execute("SELECT * FROM markets WHERE id = ?", (m0["id"],)).fetchone()
-    assert m0["proposed_outcome_id"] == outs[0]["id"] and m0["closes_at"] <= appmod.now_str()
+    assert m0["status"] == "resolved" and m0["resolved_outcome_id"] == d_out and m0["proposed_outcome_id"] is None
+    assert balance(db, bettor) > before + 300.0
+    with pytest.raises(appmod.TradeError, match="paid out"):
+        appmod.undo_bracket_result(db, bid, 0)
     assert 2 not in appmod.bracket_markets(db, bid)
     appmod.set_bracket_result(db, bid, 1, 1, admin)
     final = appmod.bracket_markets(db, bid)[2]
-    assert [o["label"] for o in appmod.get_outcomes(db, final["id"])] == ["A", "B"]
+    assert [o["label"] for o in appmod.get_outcomes(db, final["id"])] == ["D", "B"]
 
-    # undo: the semifinal's proposal is taken back and the final's market, whose matchup is gone, is cancelled
-    appmod.undo_bracket_result(db, bid, 1)
-    m1 = db.execute("SELECT * FROM markets WHERE bracket_id = ? AND bracket_game = 1", (bid,)).fetchone()
-    assert m1["status"] == "open" and m1["proposed_outcome_id"] is None and m1["closes_at"] > appmod.now_str()
-    assert db.execute("SELECT status FROM markets WHERE id = ?", (final["id"],)).fetchone()[0] == "cancelled"
-    assert 2 not in appmod.bracket_markets(db, bid)
-
-    # once a game's market has paid out, its result can't be undone
-    db.execute("UPDATE markets SET finalizes_at = ? WHERE id = ?", ("2000-01-01 00:00:00", m0["id"]))
-    db.commit()
-    appmod.finalize_due(db)
-    assert db.execute("SELECT status FROM markets WHERE id = ?", (m0["id"],)).fetchone()[0] == "resolved"
-    appmod.set_bracket_result(db, bid, 1, 2, admin)  # C beats B this time: a fresh final market
-    assert [o["label"] for o in appmod.get_outcomes(db, appmod.bracket_markets(db, bid)[2]["id"])] == ["A", "C"]
     # cancelling the bracket voids every market that hasn't paid out
     appmod.cancel_bracket(db, bid)
     statuses = {m["bracket_game"]: m["status"] for m in
                 db.execute("SELECT * FROM markets WHERE bracket_id = ? ORDER BY id", (bid,)).fetchall()}
-    assert statuses[0] == "resolved" and statuses[2] == "cancelled"
+    assert statuses[0] == statuses[1] == "resolved" and statuses[2] == "cancelled"
     assert db.execute("SELECT COUNT(*) FROM markets WHERE bracket_id = ? AND status = 'open'", (bid,)).fetchone()[0] == 0
     db.close()
 
 
-def test_undo_is_blocked_once_the_game_market_paid_out(env):
+def test_undo_voids_the_next_games_market(env, monkeypatch):
     admin = make_user("admin", is_admin=1)
     db = appmod.connect()
     bid = new_bracket(db, admin)
-    appmod.ensure_bracket_markets(db, bid)
     lock(db, bid)
+    real_ensure = appmod.ensure_bracket_markets
+    monkeypatch.setattr(appmod, "ensure_bracket_markets", lambda db, b: 0)  # the semifinals get no markets
     appmod.set_bracket_result(db, bid, 0, 0, admin)
-    mid = appmod.bracket_markets(db, bid)[0]["id"]
-    db.execute("UPDATE markets SET finalizes_at = ? WHERE id = ?", ("2000-01-01 00:00:00", mid))
-    db.commit()
-    appmod.finalize_due(db)
-    with pytest.raises(appmod.TradeError, match="paid out"):
-        appmod.undo_bracket_result(db, bid, 0)
+    appmod.set_bracket_result(db, bid, 1, 1, admin)
+    assert real_ensure(db, bid) == 1          # just the final's
+    final = appmod.bracket_markets(db, bid)[2]
+    monkeypatch.setattr(appmod, "ensure_bracket_markets", real_ensure)
+    appmod.undo_bracket_result(db, bid, 1)    # its matchup is gone: voided and refunded
+    assert db.execute("SELECT status FROM markets WHERE id = ?", (final["id"],)).fetchone()[0] == "cancelled"
+    assert 2 not in appmod.bracket_markets(db, bid)
     db.close()
+
+
+def test_win_chances_blend_seeds_with_picks():
+    counts = brackets.pick_counts([{0: 3}, {0: 3}, {0: 3}, {0: 0}])
+    assert counts == {0: {3: 3, 0: 1}}
+    assert brackets.pick_prob({}, 0, 0, 3) == pytest.approx(brackets.seed_prob(0, 3))   # no picks: the seeds
+    w = brackets.SEED_WEIGHT
+    assert brackets.pick_prob(counts, 0, 0, 3) == pytest.approx((w * 2 / 3 + 1) / (w + 4))
+    assert brackets.pick_prob(counts, 0, 3, 0) == pytest.approx(1 - brackets.pick_prob(counts, 0, 0, 3))
+    many = brackets.pick_counts([{0: 3}] * 40)   # lots of brackets backing the underdog make it the favorite
+    assert brackets.pick_prob(many, 0, 3, 0) > 0.5
 
 
 def test_bracket_page_shows_status_odds_and_analytics(env):
@@ -433,7 +436,8 @@ def test_bracket_page_shows_status_odds_and_analytics(env):
     page = env.get(f"/brackets/{bid}").get_data(as_text=True)
     assert "Open for picks" in page and "Most likely to win" in page and "Up next" in page
     assert "Bet on this game" in page          # markets opened on their own (housekeeping)
-    assert ">67%<" in page                     # Lions (seed 1) vs Wolves (seed 4): 2/3 from the seeds
+    # Lions (seed 1) vs Wolves (seed 4): 2/3 from the seeds, one bracket each way -> (10 * 2/3 + 1) / 12 = 64%
+    assert ">64%<" in page
     db = appmod.connect()
     lock(db, bid)
     appmod.set_bracket_result(db, bid, 0, 0, admin)  # Lions beat Wolves: bob's champion is out

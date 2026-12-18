@@ -242,3 +242,25 @@ def entry_odds(games, results, entries, rng, sims, prob=_seed_only):
             top3[r[2]] += 1
     total = sims if undecided else 1
     return [{"first": first[i] / total, "top3": top3[i] / total} for i in range(n)]
+
+
+SEED_WEIGHT = 10  # the seed odds count as this many brackets' worth of picks in pick_prob
+
+
+def pick_counts(entries_picks):
+    """{game: {team: how many brackets picked that team to win that game}} from a list of picks dicts."""
+    out = {}
+    for picks in entries_picks:
+        for gid, t in picks.items():
+            out.setdefault(gid, {})
+            out[gid][t] = out[gid].get(t, 0) + 1
+    return out
+
+
+def pick_prob(counts, gid, a, b, weight=SEED_WEIGHT):
+    """Chance team a beats team b in game gid, from the seeds and the brackets that picked either to win it. The
+    seed odds act as `weight` brackets' worth of picks: with no picks it's the seed odds, and the more brackets pick
+    one side, the more the crowd decides it."""
+    g = counts.get(gid, {})
+    na, nb = g.get(a, 0), g.get(b, 0)
+    return (weight * seed_prob(a, b) + na) / (weight + na + nb)

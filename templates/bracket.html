@@ -4,7 +4,7 @@
   {%- set go = an.games.get(gm.id) -%}
   {%- if go and gm.result is none and t is not none and go.a is defined -%}
     {%- set p = go.pa if t == go.a else (go.pb if t == go.b else none) -%}
-    {%- if p is not none %}<span class="bk-pct {{ 'fav' if p >= 0.5 }}" title="{{ 'Market price' if go.from_market else 'From seeds' }}">{{ (p * 100)|round|int }}%</span>{% endif -%}
+    {%- if p is not none %}<span class="bk-pct {{ 'fav' if p >= 0.5 }}" title="From the seeds and the brackets' picks">{{ (p * 100)|round|int }}%</span>{% endif -%}
   {%- endif -%}
 {%- endmacro %}
 {% macro mlink(gm) -%}
@@ -12,7 +12,7 @@
   {%- if go and go.market -%}
   {%- set mk = go.market -%}
   <a class="bk-market small" href="{{ url_for('market', mid=mk.id) }}">
-    {%- if mk.status == 'resolved' %}Market settled{% elif mk.proposed_outcome_id %}Market paying out{% else %}Bet on this game →{% endif -%}
+    {%- if mk.status == 'resolved' %}Market settled{% else %}Bet on this game →{% endif -%}
   </a>
   {%- endif -%}
 {%- endmacro %}
@@ -34,7 +34,7 @@
     <form method="post" action="{{ url_for('bracket_result', bid=br.id) }}" class="bk-admin">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <input type="hidden" name="game" value="{{ gm.id }}"><input type="hidden" name="team" value="{{ s.real }}">
-      <button class="btn btn-small btn-ghost" data-confirm="Everyone who picked {{ s.real_name }} gets Ⓜ{{ br.pick_reward|money }}."
+      <button class="btn btn-small btn-ghost" data-confirm="Everyone who picked {{ s.real_name }} gets Ⓜ{{ br.pick_reward|money }}, and this game's market pays out right away, so this can't be undone."
         data-confirm-title="{{ s.real_name }} won this game?" data-confirm-label="Enter result">Won</button>
     </form>
     {%- endif %}
@@ -74,7 +74,7 @@
     {% for u in an.upcoming[:8] %}
     <div class="bks-match">
       <div class="bks-match-top"><span class="muted small">{{ u.round }}</span>
-        {% if u.market %}<a class="small" href="{{ url_for('market', mid=u.market.id) }}">{{ 'Paying out' if u.market.proposed_outcome_id else 'Bet →' }}</a>{% endif %}</div>
+        {% if u.market %}<a class="small" href="{{ url_for('market', mid=u.market.id) }}">Bet →</a>{% endif %}</div>
       <div class="bks-row"><span>{{ u.a + 1 }} {{ u.a_name }}</span><b>{{ (u.pa * 100)|round|int }}%</b></div>
       <div class="bks-odds"><span style="width: {{ u.pa * 100 }}%"></span></div>
       <div class="bks-row"><span>{{ u.b + 1 }} {{ u.b_name }}</span><b>{{ (u.pb * 100)|round|int }}%</b></div>
@@ -82,7 +82,7 @@
     {% endfor %}
   </div>
   {% if an.upcoming|length > 8 %}<p class="muted small">+ {{ an.upcoming|length - 8 }} more games below.</p>{% endif %}
-  <p class="muted small">Win chances come from each game's “who wins” market while it's open, and from the seeds for games further on.</p>
+  <p class="muted small">Win chances blend the seeds with how many brackets picked each team to win that game: the more brackets pick a team, the more the crowd counts.</p>
   {% endif %}
 </section>
 
@@ -192,7 +192,7 @@
 {% if br.status != 'cancelled' %}
 <div class="card" id="odds">
   <h2>Most likely to win</h2>
-  <p class="muted small">Each team's chance of winning each round, with results so far counted as certain.</p>
+  <p class="muted small">Each team's chance of winning each round, from the seeds and the brackets' picks, with results so far counted as certain.</p>
   {% macro odds_rows(rows) %}
   <div class="table-scroll"><table class="table bk-odds-table">
     <thead><tr><th>Team</th>{% for rn in an.round_names %}<th class="num">{{ 'Champion' if loop.last else rn }}</th>{% endfor %}</tr></thead>
