@@ -380,11 +380,14 @@ def test_ticket_price_scales_with_the_pot_and_tickets_held():
 def test_income_tax_brackets_are_marginal():
     due = appmod.income_tax_due
     assert due(0) == 0 and due(-500) == 0 and due(1000) == 0
-    assert due(2000) == 100.0                      # 10% of the 1,000 above Ⓜ1,000
-    assert due(20000) == 900.0 + 2000.0            # 10% of 9,000 + 20% of 10,000
-    assert due(1_000_000) == 900.0 + 18000.0 + 270000.0
-    assert due(2_000_000) == 900.0 + 18000.0 + 270000.0 + 400000.0  # 40% above Ⓜ1M
-    assert appmod.income_tax_rate(500) == 0.0 and appmod.income_tax_rate(5_000_000) == 0.40
+    assert due(2000) == 30.0                       # 3% of the 1,000 above Ⓜ1,000
+    assert due(20000) == 270.0 + 600.0             # 3% of 9,000 + 6% of 10,000
+    assert due(1_000_000) == 270.0 + 5400.0 + 90000.0
+    assert due(2_000_000) == 270.0 + 5400.0 + 90000.0 + 150000.0  # 15% above Ⓜ1M
+    # millionaires pay 10-15% overall
+    assert 0.09 < due(1_000_000) / 1_000_000 < 0.10 and 0.12 < due(2_000_000) / 2_000_000 < 0.15
+    assert due(100_000_000) / 100_000_000 < 0.15
+    assert appmod.income_tax_rate(500) == 0.0 and appmod.income_tax_rate(5_000_000) == 0.15
 
 
 def test_weekly_income_tax_funds_the_pot_and_the_bottom(env):
@@ -403,21 +406,21 @@ def test_weekly_income_tax_funds_the_pot_and_the_bottom(env):
     db.execute("UPDATE users SET balance = balance + 5000 WHERE id = ?", (mid[0],))
     appmod.shift_tax_mark(db, mid[0], 5000.0)
     db.commit()
-    assert appmod.taxable_gain(db, rich) == (20000.0, 2900.0)
+    assert appmod.taxable_gain(db, rich) == (20000.0, 870.0)
     total_before = db.execute("SELECT SUM(balance) FROM users").fetchone()[0]
 
     draw = appmod.ensure_open_lottery_draw(db)
     db.commit()
     res = appmod.collect_income_tax(db, draw["id"])
-    assert res["collected"] == 2900.0 and res["payers"] == 1
+    assert res["collected"] == 870.0 and res["payers"] == 1
     bal = lambda u: db.execute("SELECT balance FROM users WHERE id = ?", (u,)).fetchone()[0]
-    assert bal(rich) == 30000.0 - 2900.0
+    assert bal(rich) == 30000.0 - 870.0
     assert bal(mid[0]) == 8000.0                # the admin gift wasn't taxed
     # 20% to the poorest quarter of the 8 active non-payers (2 players), the rest into the pot
-    assert bal(poor[0]) == 100.0 + 290.0 and bal(poor[1]) == 101.0 + 290.0
+    assert bal(poor[0]) == 100.0 + 87.0 and bal(poor[1]) == 101.0 + 87.0
     assert bal(poor[2]) == 102.0 and bal(mid[1]) == 3001.0
     d = db.execute("SELECT pot, tax_inflows FROM lottery_draws WHERE id = ?", (draw["id"],)).fetchone()
-    assert d["pot"] == d["tax_inflows"] == 2900.0 * 0.8
+    assert d["pot"] == d["tax_inflows"] == 870.0 * 0.8
     # nothing created or destroyed
     assert db.execute("SELECT SUM(balance) FROM users").fetchone()[0] + d["pot"] == pytest.approx(total_before)
 
@@ -445,12 +448,12 @@ def test_income_tax_is_collected_with_the_draw_and_shown(env):
     db.commit()
     login(env, "rich")
     page = env.get("/lottery").get_data(as_text=True)
-    assert "Income tax" in page and "Ⓜ11,000.00" in page and "Ⓜ1,100.00" in page  # 900 + 20% of 1,000
+    assert "Income tax" in page and "Ⓜ11,000.00" in page and "Ⓜ330.00" in page  # 3% of 9,000 + 6% of 1,000
     assert "Income tax" in env.get("/how-it-works").get_data(as_text=True)
     res = appmod.settle_due_lottery(db, force_draw_id=draw["id"])
     assert res is not None
-    assert db.execute("SELECT balance FROM users WHERE id = ?", (rich,)).fetchone()[0] == 12000.0 - 1100.0
-    assert db.execute("SELECT tax_inflows FROM lottery_draws WHERE id = ?", (draw["id"],)).fetchone()[0] == 1100.0  # nobody else to rebate, so it all goes in
+    assert db.execute("SELECT balance FROM users WHERE id = ?", (rich,)).fetchone()[0] == 12000.0 - 330.0
+    assert db.execute("SELECT tax_inflows FROM lottery_draws WHERE id = ?", (draw["id"],)).fetchone()[0] == 330.0  # nobody else to rebate, so it all goes in
     db.close()
 
 

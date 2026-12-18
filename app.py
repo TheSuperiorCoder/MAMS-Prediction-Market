@@ -6847,12 +6847,12 @@ def buy_lottery_tickets(db, user_id, count):
 # part of the week's gain inside its bracket. Admin balance changes and tax rebates move the mark with them, so they
 # aren't taxed. Of what's collected, INCOME_TAX_REBATE_SHARE is split equally among the poorest active players and the
 # rest goes into the lottery pot being drawn. No money is created or destroyed.
-INCOME_TAX_BRACKETS = (  # (top of the bracket, rate); None = no top
-    (1_000.0, 0.00),
-    (10_000.0, 0.10),
-    (100_000.0, 0.20),
-    (1_000_000.0, 0.30),
-    (None, 0.40),
+INCOME_TAX_BRACKETS = (  # (top of the bracket, rate); None = no top. A Ⓜ1M week pays about 9.6% overall, and
+    (1_000.0, 0.00),       # the overall rate climbs toward 15% above that.
+    (10_000.0, 0.03),
+    (100_000.0, 0.06),
+    (1_000_000.0, 0.10),
+    (None, 0.15),
 )
 INCOME_TAX_REBATE_SHARE = 0.20   # to the bottom of the leaderboard
 INCOME_TAX_BOTTOM_SHARE = 0.25   # the poorest quarter of active players gets the rebate
