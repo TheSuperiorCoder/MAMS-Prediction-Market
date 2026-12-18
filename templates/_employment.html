@@ -1,0 +1,48 @@
+{# Employment card for profiles. emp comes from employment_summary(); own=True on the player's own pages. #}
+{% macro employment_card(emp, own=False, name='') %}
+<section class="card employment-card" id="employment" aria-label="Employment">
+  <div class="card-head">
+    <h2>💼 Employment</h2>
+    {% if own %}
+      {% if emp.today == 'open' %}<a class="btn btn-small" href="{{ url_for('jobs_page') }}">Work today's shift →</a>
+      {% elif emp.today == 'active' %}<a class="btn btn-small" href="{{ url_for('jobs_page') }}">Back to your shift →</a>
+      {% else %}<span class="muted small">✓ Done for today · <a href="{{ url_for('jobs_page') }}">Jobs →</a></span>{% endif %}
+    {% else %}<a class="small" href="{{ url_for('jobs_page') }}">Company directory →</a>{% endif %}
+  </div>
+  {% if emp.main %}
+  <div class="emp-main">
+    <span class="emp-emoji" aria-hidden="true">{{ emp.main.emoji }}</span>
+    <div>
+      <div class="emp-title">{{ emp.main.rank.title }}</div>
+      <div class="muted small">{{ emp.main.name }} · rank {{ emp.main.rank.rank }} of {{ emp.main.top_rank }} · Ⓜ{{ emp.main.rank.get('normal_pay', emp.main.rank.pay)|money }}/shift</div>
+    </div>
+  </div>
+  {% else %}
+  <p class="muted">{{ 'You haven\'t' if own else (name ~ ' hasn\'t') }} worked a shift yet.{% if own %} Pick a career on the <a href="{{ url_for('jobs_page') }}">Jobs</a> page: one shift (or Ⓜ50 welfare) a day.{% endif %}</p>
+  {% endif %}
+  <div class="kpis emp-kpis">
+    <div class="kpi"><span>Earned from jobs</span><strong>Ⓜ{{ emp.earned|money }}</strong></div>
+    <div class="kpi"><span>Shifts worked</span><strong>{{ emp.shifts }}</strong></div>
+    <div class="kpi"><span>Welfare claims</span><strong>{{ emp.welfare_n }}</strong>{% if emp.welfare_n %}<small class="muted">Ⓜ{{ emp.welfare_paid|money }}</small>{% endif %}</div>
+  </div>
+  <div class="emp-careers">
+    {% for c in emp.careers %}
+    <div class="emp-career {{ 'idle' if not c.shifts }}">
+      <div class="emp-career-top"><b>{{ c.emoji }} {{ c.name }}</b><span class="muted small">{{ c.shifts }} shift{{ '' if c.shifts == 1 else 's' }}</span></div>
+      <div class="small">{{ c.rank.title }}{% if c.next %} <span class="muted">→ {{ c.next.title }} at {{ c.next.min_xp }} XP</span>{% else %} <span class="up">· top rank</span>{% endif %}</div>
+      <div class="emp-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{{ c.pct }}"><span style="width: {{ c.pct }}%"></span></div>
+      <div class="muted small">{{ c.xp }} XP · Ⓜ{{ c.earned|money }} earned{% if c.firings %} · fired {{ c.firings }}×{% endif %}</div>
+    </div>
+    {% endfor %}
+  </div>
+  {% if emp.recent %}
+  <details class="emp-recent"><summary class="small">Recent shifts</summary>
+    <table class="table"><tbody>
+      {% for r in emp.recent %}
+      <tr><td>{{ r.emoji }} {{ r.name }}</td><td class="muted small">{{ r.shift_date }}</td><td class="small">{{ r.summary }}</td><td class="num">Ⓜ{{ r.payout|money }}</td></tr>
+      {% endfor %}
+    </tbody></table>
+  </details>
+  {% endif %}
+</section>
+{% endmacro %}

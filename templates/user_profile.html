@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% from "_ui.html" import avatar_icon %}
+{% from "_employment.html" import employment_card %}
 {% block title %}{{ target.username }} · MAMS Prediction Market{% endblock %}
 {% block content %}
 <nav class="crumbs" aria-label="Breadcrumb">
@@ -33,6 +34,8 @@
   <div class="kpi"><span>In open bets</span><strong>Ⓜ{{ invested|money }}</strong></div>
   <div class="kpi"><span>Credit score</span><strong>{% if target.credit is not none %}<a href="{{ url_for('user_credit', username=target.username) }}">{{ target.credit }}</a>{% else %}—{% endif %}</strong></div>
 </div>
+
+{{ employment_card(emp, own=is_me, name=target.username) }}
 
 <div class="card">
   <div class="card-head">

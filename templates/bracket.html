@@ -86,6 +86,57 @@
   {% endif %}
 </section>
 
+  {% macro odds_rows(rows) %}
+  <div class="table-scroll"><table class="table bk-odds-table">
+    <thead><tr><th>Team</th>{% for rn in an.round_names %}<th class="num">{{ 'Champion' if loop.last else rn }}</th>{% endfor %}</tr></thead>
+    <tbody>
+    {% for t in rows %}
+      <tr class="{{ '' if t.alive else 'muted' }}">
+        <td><span class="bk-seed">{{ t.seed }}</span> {% if t.alive %}{{ t.name }}{% else %}<s>{{ t.name }}</s>{% endif %}</td>
+        {% for p in t.rounds %}<td class="num">{{ pctfmt(p) }}</td>{% endfor %}
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+  {% endmacro %}
+{% if br.status != 'cancelled' %}
+<div class="bk-analytics" id="odds">
+  <section class="card bk-champ-card" aria-label="Most likely to win">
+    <div class="card-head"><h2>🏆 Most likely to win</h2><span class="muted small">from the seeds and the brackets' picks</span></div>
+    <div class="bk-champs">
+      {% for t in an.teams[:8] %}
+      <div class="bk-champ {{ '' if t.alive else 'out' }}">
+        <span class="bk-seed">{{ t.seed }}</span>
+        <span class="bk-champ-name">{% if t.alive %}{{ t.name }}{% else %}<s>{{ t.name }}</s>{% endif %}</span>
+        <span class="bk-champ-bar"><span style="width: {{ (t.champ / an.teams[0].champ * 100) if an.teams[0].champ else 0 }}%"></span></span>
+        <b class="bk-champ-pct">{{ pctfmt(t.champ) }}</b>
+      </div>
+      {% endfor %}
+    </div>
+    <details class="bk-rounds"><summary class="small">Every team's chance in each round</summary>
+      {{ odds_rows(an.teams) }}
+    </details>
+  </section>
+  <section class="card bk-leaders-card" aria-label="Bracket standings">
+    <div class="card-head"><h2>📈 Standings</h2><a class="small" href="#standings">All {{ standings|length }} →</a></div>
+    {% if standings %}
+      {% set show_odds = locked and br.status == 'open' %}
+      <div class="bk-leaders">
+        {% for e in standings[:6] %}{% set ea = an.entry.get(e.id, {}) %}
+        <div class="bk-leader {{ 'me' if mine and e.id == mine.id }}">
+          <span class="bk-leader-rank">{{ loop.index }}</span>
+          <span class="bk-leader-name">{{ e.username }}{% if ea.champ and locked %}<span class="muted small"> · {{ '🏆 ' if ea.champ_alive }}{{ ea.champ }}</span>{% endif %}</span>
+          <span class="bk-leader-score"><b>{{ e.correct }}</b><span class="muted small"> right{% if locked %} · max {{ ea.max }}{% endif %}</span></span>
+          {% if show_odds %}<span class="bk-leader-win" title="Chance of finishing 1st"><b>{{ pctfmt(ea.first) }}</b><span class="muted small"> to win</span></span>{% endif %}
+        </div>
+        {% endfor %}
+      </div>
+      {% if not locked %}<p class="muted small">Win chances for each bracket appear once picks lock.</p>{% endif %}
+    {% else %}<p class="muted">No brackets entered yet.</p>{% endif %}
+  </section>
+</div>
+{% endif %}
+
 <div class="card bracket-head">
   <div class="bracket-head-stats">
     {% if not locked %}<div><span class="muted small">Picks lock</span><b>{{ br.locks_at|when }}</b></div>{% endif %}
@@ -161,7 +212,7 @@
 <script type="application/json" id="bracket-data">{{ data|tojson }}</script>
 {% endif %}
 
-<div class="card">
+<div class="card" id="standings">
   <h2>Standings <span class="muted small">{{ standings|length }} bracket{{ '' if standings|length == 1 else 's' }}</span></h2>
   {% if standings %}
   {% set show_odds = locked and br.status == 'open' %}
@@ -189,25 +240,4 @@
   {% else %}<p class="muted">No brackets entered yet.</p>{% endif %}
 </div>
 
-{% if br.status != 'cancelled' %}
-<div class="card" id="odds">
-  <h2>Most likely to win</h2>
-  <p class="muted small">Each team's chance of winning each round, from the seeds and the brackets' picks, with results so far counted as certain.</p>
-  {% macro odds_rows(rows) %}
-  <div class="table-scroll"><table class="table bk-odds-table">
-    <thead><tr><th>Team</th>{% for rn in an.round_names %}<th class="num">{{ 'Champion' if loop.last else rn }}</th>{% endfor %}</tr></thead>
-    <tbody>
-    {% for t in rows %}
-      <tr class="{{ '' if t.alive else 'muted' }}">
-        <td><span class="bk-seed">{{ t.seed }}</span> {% if t.alive %}{{ t.name }}{% else %}<s>{{ t.name }}</s>{% endif %}</td>
-        {% for p in t.rounds %}<td class="num">{{ pctfmt(p) }}</td>{% endfor %}
-      </tr>
-    {% endfor %}
-    </tbody>
-  </table></div>
-  {% endmacro %}
-  {{ odds_rows(an.teams[:16]) }}
-  {% if an.teams|length > 16 %}<details><summary class="small">Show the other {{ an.teams|length - 16 }} teams</summary>{{ odds_rows(an.teams[16:]) }}</details>{% endif %}
-</div>
-{% endif %}
 {% endblock %}

@@ -1731,3 +1731,37 @@ tr.me td { background: color-mix(in srgb, var(--brand) 8%, transparent); }
 .bk-pct.fav { color: var(--yes-strong); font-weight: 650; }
 .bk-market { display: block; padding: 4px 10px 6px; border-top: 1px dashed var(--line); }
 .bk-odds-table td, .bk-odds-table th { white-space: nowrap; }
+
+/* employment card on profiles */
+.employment-card { border-color: color-mix(in srgb, var(--brand) 35%, var(--line)); }
+.emp-main { display: flex; align-items: center; gap: 14px; margin: 4px 0 14px; }
+.emp-emoji { font-size: 2.4rem; line-height: 1; }
+.emp-title { font-size: 1.35rem; font-weight: 800; letter-spacing: -.01em; }
+.emp-kpis { margin-bottom: 12px; }
+.emp-kpis .kpi strong { font-size: 1.25rem; }
+.emp-careers { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
+.emp-career { border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 10px 12px; display: flex; flex-direction: column; gap: 4px; }
+.emp-career.idle { opacity: .7; }
+.emp-career-top { display: flex; justify-content: space-between; gap: 8px; }
+.emp-bar { height: 6px; border-radius: 99px; background: var(--surface-2); overflow: hidden; }
+.emp-bar span { display: block; height: 100%; background: var(--brand); }
+.emp-recent { margin-top: 10px; }
+
+/* bracket analytics panel, right under the status */
+.bk-analytics { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; margin-bottom: 14px; }
+.bk-analytics > .card { margin: 0; }
+.bk-champs { display: flex; flex-direction: column; gap: 7px; }
+.bk-champ { display: grid; grid-template-columns: 1.6em minmax(0, 9em) 1fr 3.4em; align-items: center; gap: 8px; }
+.bk-champ.out { opacity: .55; }
+.bk-champ-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.bk-champ-bar { height: 10px; border-radius: 99px; background: var(--surface-2); overflow: hidden; }
+.bk-champ-bar span { display: block; height: 100%; background: linear-gradient(90deg, var(--gold), var(--yes)); border-radius: inherit; }
+.bk-champ-pct { text-align: right; font-variant-numeric: tabular-nums; }
+.bk-rounds { margin-top: 10px; }
+.bk-leaders { display: flex; flex-direction: column; }
+.bk-leader { display: grid; grid-template-columns: 1.8em minmax(0, 1fr) auto auto; align-items: center; gap: 10px; padding: 7px 4px; border-top: 1px solid var(--line); }
+.bk-leader:first-child { border-top: 0; }
+.bk-leader.me { background: color-mix(in srgb, var(--brand) 8%, transparent); border-radius: var(--radius-sm); }
+.bk-leader-rank { font-weight: 800; color: var(--muted); text-align: center; }
+.bk-leader-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.bk-leader-score, .bk-leader-win { white-space: nowrap; font-variant-numeric: tabular-nums; }

@@ -456,3 +456,44 @@ def test_bracket_page_shows_status_odds_and_analytics(env):
     # the Markets page card shows the stage and favorite
     home = env.get("/").get_data(as_text=True)
     assert "favorite: <b>Lions</b>" in home
+
+
+def test_match_markets_start_at_the_bracket_odds_until_someone_bets(env):
+    admin = make_user("admin", is_admin=1)
+    pickers = [make_user(f"p{i}") for i in range(6)]
+    bettor = make_user("bettor", 5000.0)
+    db = appmod.connect()
+    bid = new_bracket(db, admin)  # semis A-D (game 0) and B-C (game 1)
+    appmod.ensure_bracket_markets(db, bid)
+    for u in pickers:  # everyone backs the underdog D
+        appmod.save_bracket_picks(db, u, bid, {0: 3})
+    appmod.sync_bracket_market_prices(db, bid)
+    br = db.execute("SELECT * FROM brackets WHERE id = ?", (bid,)).fetchone()
+    shown = appmod.bracket_analytics(db, br, [])["games"][0]["pa"]
+    assert shown == pytest.approx((10 * 2 / 3 + 0) / 16)  # seeds worth 10 picks, 6 picks for D
+    mk = appmod.bracket_markets(db, bid)[0]
+    outs = appmod.get_outcomes(db, mk["id"])
+    price = appmod.lmsr.prices([o["shares"] for o in outs], mk["b"])[0]
+    assert price == pytest.approx(shown, abs=0.002)  # the market sits at the shown chance
+    # after a bet, the market's own price is left alone
+    appmod.execute_trade(db, bettor, mk["id"], outs[0]["id"], "buy", 200.0)
+    after_bet = [o["shares"] for o in appmod.get_outcomes(db, mk["id"])]
+    appmod.save_bracket_picks(db, bettor, bid, {0: 3})
+    appmod.sync_bracket_market_prices(db, bid)
+    assert [o["shares"] for o in appmod.get_outcomes(db, mk["id"])] == after_bet
+    db.close()
+
+
+def test_analytics_sit_right_under_the_status(env):
+    admin = make_user("admin", is_admin=1)
+    alice = make_user("alice")
+    db = appmod.connect()
+    bid = new_bracket(db, admin, teams=("Lions", "Tigers", "Bears", "Wolves"))
+    appmod.save_bracket_picks(db, alice, bid, {0: 0, 1: 1, 2: 0})
+    db.close()
+    login(env, "alice")
+    page = env.get(f"/brackets/{bid}").get_data(as_text=True)
+    status, champs, bracket = (page.index("bracket-status"), page.index("Most likely to win"),
+                               page.index('class="bracket-scroll"'))
+    assert status < champs < bracket
+    assert page.index('class="bk-leader') < bracket

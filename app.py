@@ -5006,6 +5006,43 @@ def user_worth_history(db, user_id, current_worth, points=100):
     return [{"t": t, "p": [v]} for t, v in series]
 
 
+def employment_summary(db, user_id, with_today=False):
+    """A player's careers for their profile: each career's rank, XP progress and earnings, their main job (highest
+    rank, then most earned), totals, recent shifts and, for their own pages, whether today's shift is still open."""
+    rows = {r["career"]: r for r in db.execute("SELECT * FROM user_careers WHERE user_id = ?", (user_id,))}
+    careers = []
+    for key in jobs.CAREER_ORDER:
+        meta, row = jobs.CAREERS[key], rows.get(key)
+        xp = int(row["xp"]) if row else 0
+        cur_r, nxt_r = jobs.rank_for_xp(key, xp)
+        pct = 100 if nxt_r is None else min(100, int(100 * (xp - cur_r["min_xp"]) / max(1, nxt_r["min_xp"] - cur_r["min_xp"])))
+        careers.append({"key": key, "name": meta["name"], "emoji": meta["emoji"], "xp": xp, "rank": cur_r,
+                        "next": nxt_r, "pct": pct, "top_rank": len(meta["ranks"]),
+                        "shifts": int(row["total_shifts"]) if row else 0,
+                        "clean": int(row["clean_shifts"]) if row else 0,
+                        "firings": int(row["firings"]) if row else 0,
+                        "earned": float(row["total_earned"]) if row else 0.0})
+    worked = [c for c in careers if c["shifts"]]
+    main = max(worked, key=lambda c: (c["rank"]["rank"], c["earned"], c["xp"])) if worked else None
+    welfare = db.execute("SELECT COUNT(*) AS n, COALESCE(SUM(payout), 0) AS paid FROM job_shifts "
+                         "WHERE user_id = ? AND career = 'welfare' AND status = 'done'", (user_id,)).fetchone()
+    recent = db.execute("SELECT career, shift_date, payout, xp_delta, outcome, summary FROM job_shifts "
+                        "WHERE user_id = ? AND status = 'done' ORDER BY id DESC LIMIT 5", (user_id,)).fetchall()
+    out = {"careers": careers, "main": main, "shifts": sum(c["shifts"] for c in careers),
+           "earned": sum(c["earned"] for c in careers), "welfare_n": welfare["n"], "welfare_paid": welfare["paid"],
+           "recent": [dict(r, name=jobs.CAREERS[r["career"]]["name"] if r["career"] in jobs.CAREERS else "Welfare",
+                           emoji=jobs.CAREERS[r["career"]]["emoji"] if r["career"] in jobs.CAREERS else "🧾")
+                      for r in recent]}
+    if with_today:
+        today = date.today().isoformat()
+        shift = db.execute("SELECT * FROM job_shifts WHERE user_id = ? AND shift_date = ? LIMIT 1",
+                           (user_id, today)).fetchone()
+        last_bonus = db.execute("SELECT last_bonus FROM users WHERE id = ?", (user_id,)).fetchone()["last_bonus"]
+        out["today"] = ("active" if shift is not None and shift["status"] == "active"
+                        else "done" if shift is not None or last_bonus == today else "open")
+    return out
+
+
 @app.route("/u/<username>")
 def public_profile(username):
     db = get_db()
@@ -5081,6 +5118,7 @@ def public_profile(username):
         trade_stats=trade_stats, won_mkts=won_mkts, casino_stats=casino_stats,
         lotto_stats=lotto_stats, open_pos=open_pos,
         is_me=bool(g.user and g.user["id"] == uid),
+        emp=employment_summary(db, uid, with_today=bool(g.user and g.user["id"] == uid)),
     )
 
 
@@ -5156,7 +5194,8 @@ def account_email():
     pending = challenge["email"] if challenge and challenge["email"] and challenge["expires_at"] >= time.time() else None
     custom = profile_customization_context(db, u) if u["email_verified"] else None
     return render_template("account_email.html", pending=pending,
-                           current=u["email"] if u["email_verified"] else None, custom=custom)
+                           current=u["email"] if u["email_verified"] else None, custom=custom,
+                           emp=employment_summary(db, u["id"], with_today=True) if custom else None)
 
 
 @app.post("/account/username")
@@ -11677,7 +11716,8 @@ def cancel_bracket(db, bracket_id):
 # ---------------------------------------------------------------- bracket "who wins" markets & odds
 # Every game whose two teams are known gets a market with the two teams as its outcomes (outcome 0 is the game's
 # first team), opened automatically: first-round games when the bracket is made, later ones as results come in.
-# It opens at the game's win chance (below) and charges no entry fee. Entering the game's result closes it and
+# It opens at the game's win chance (below), stays there until its first bet, and charges no entry fee.
+# Entering the game's result closes it and
 # pays it out at once, with no challenge window, so that result can't be undone afterwards. If a matchup stops
 # being real (an earlier result was undone, or the bracket was cancelled) its market is cancelled and every bet
 # refunded. Win chances on the bracket page blend the seeds with how many brackets picked each team to win the
@@ -11696,6 +11736,48 @@ def bracket_markets(db, bracket_id):
         "SELECT * FROM markets WHERE bracket_id = ? AND status != 'cancelled' ORDER BY id", (bracket_id,))}
 
 
+def _bracket_market_shares(p, liq):
+    """Outcome shares that price the first team at p (kept between 2% and 98%)."""
+    p = min(max(p, 0.02), 0.98)
+    return (round(liq * math.log(p / (1 - p)), 2) if p > 0.5 else 0.0,
+            round(liq * math.log((1 - p) / p), 2) if p < 0.5 else 0.0)
+
+
+def sync_bracket_market_prices(db, bracket_id):
+    """Keep each untouched match market (no bets or limit orders yet) at the game's current win chance, which moves
+    as brackets are filled in. Once someone bets, the market's own price takes over."""
+    br = db.execute("SELECT * FROM brackets WHERE id = ?", (bracket_id,)).fetchone()
+    if br is None or br["status"] != "open":
+        return 0
+    games, results = bracket_games(br), bracket_results(br)
+    prob = bracket_prob_fn(db, br)
+    moved = 0
+    for gid, mk in bracket_markets(db, bracket_id).items():
+        if mk["status"] != "open" or gid in results or db.execute(
+                "SELECT 1 FROM trades WHERE market_id = ? UNION ALL SELECT 1 FROM limit_orders WHERE market_id = ? "
+                "LIMIT 1", (mk["id"], mk["id"])).fetchone():
+            continue
+        a, b_team = brackets.participants(games, gid, results)
+        outs = get_outcomes(db, mk["id"])
+        if a is None or b_team is None or len(outs) != 2:
+            continue
+        want = _bracket_market_shares(prob(gid, a, b_team), mk["b"])
+        if abs(outs[0]["shares"] - want[0]) < 0.01 and abs(outs[1]["shares"] - want[1]) < 0.01:
+            continue
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            if db.execute("SELECT 1 FROM trades WHERE market_id = ? LIMIT 1", (mk["id"],)).fetchone() is None:
+                db.execute("UPDATE outcomes SET shares = ? WHERE id = ?", (want[0], outs[0]["id"]))
+                db.execute("UPDATE outcomes SET shares = ? WHERE id = ?", (want[1], outs[1]["id"]))
+                snapshot_prices(db, mk["id"], mk["b"])
+                moved += 1
+            db.execute("COMMIT")
+        except Exception:
+            db.execute("ROLLBACK")
+            raise
+    return moved
+
+
 def _insert_bracket_market(db, br, gid, a, b_team, games, prob):
     teams = json.loads(br["teams"])
     rnd = brackets.round_name(games[gid]["round"], brackets.round_count(len(teams)))
@@ -11712,9 +11794,7 @@ def _insert_bracket_market(db, br, gid, a, b_team, games, prob):
         "rules_source, rules_otherwise, bracket_id, bracket_game) VALUES (?, ?, 'Sports', ?, ?, NULL, ?, ?, ?, ?, ?)",
         (question, desc, liq, _bracket_market_closes(), now_str(), src, otherwise, br["id"], gid))
     mid = cur.lastrowid
-    p = min(max(prob(gid, a, b_team), 0.02), 0.98)
-    q0 = round(liq * math.log(p / (1 - p)), 2) if p > 0.5 else 0.0
-    q1 = round(liq * math.log((1 - p) / p), 2) if p < 0.5 else 0.0
+    q0, q1 = _bracket_market_shares(prob(gid, a, b_team), liq)
     db.execute("INSERT INTO outcomes (market_id, label, shares, position) VALUES (?, ?, ?, 0)", (mid, an, q0))
     db.execute("INSERT INTO outcomes (market_id, label, shares, position) VALUES (?, ?, ?, 1)", (mid, bn, q1))
     snapshot_prices(db, mid, liq)
@@ -11727,6 +11807,7 @@ def ensure_bracket_markets(db, bracket_id):
     if br is None or br["status"] != "open":
         return 0
     games, results = bracket_games(br), bracket_results(br)
+    sync_bracket_market_prices(db, bracket_id)
     if all(gid in bracket_markets(db, bracket_id) for gid in brackets.ready_games(games, results)):
         return 0
     db.execute("BEGIN IMMEDIATE")
@@ -11999,6 +12080,7 @@ def bracket_save(bid):
             picks[int(key[1:])] = int(value)
     try:
         made, total = save_bracket_picks(get_db(), g.user["id"], bid, picks)
+        sync_bracket_market_prices(get_db(), bid)
     except TradeError as e:
         flash(str(e), "error")
     else:

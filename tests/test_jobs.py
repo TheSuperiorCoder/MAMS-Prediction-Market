@@ -253,3 +253,31 @@ def test_job_cosmetics_unlocks_and_directory(env):
         "csrf_token": csrf(rp), "profile_title": "savant_20", "profile_avatar": "av_savant_20", "profile_name_color": "nc_savant",
     }, follow_redirects=True)
     assert "Profile appearance updated!" in r_eq.get_data(as_text=True)
+
+
+def test_employment_is_shown_near_the_top_of_both_profile_pages(env):
+    uid = make_user("worker")
+    other = make_user("viewer")
+    db = appmod.connect()
+    db.execute("INSERT INTO user_careers (user_id, career, xp, total_shifts, clean_shifts, total_earned, updated_at) "
+               "VALUES (?, 'doctor', 31, 9, 3, 1234.5, ?)", (uid, appmod.now_str()))
+    db.commit()
+    emp = appmod.employment_summary(db, uid, with_today=True)
+    assert emp["main"]["key"] == "doctor" and emp["main"]["rank"]["title"] == "Attending Physician"
+    assert emp["today"] == "open" and emp["shifts"] == 9 and emp["earned"] == 1234.5
+    db.close()
+
+    login(env, "worker")
+    mine = env.get("/profile").get_data(as_text=True)
+    assert "Employment" in mine and "Attending Physician" in mine and "Work today's shift →" in mine
+    assert mine.index("Employment") < mine.index("Titles, Profile Pictures")
+    public = env.get("/u/worker").get_data(as_text=True)
+    assert public.index("Employment") < public.index("Net worth history")
+    assert "Ⓜ1,234.50" in public
+
+    env.post("/jobs/welfare", data={"csrf_token": csrf(env.get("/jobs"))})
+    assert "Done for today" in env.get("/profile").get_data(as_text=True)
+
+    login(env, "viewer")
+    page = env.get("/u/worker").get_data(as_text=True)
+    assert "Attending Physician" in page and "Work today's shift →" not in page

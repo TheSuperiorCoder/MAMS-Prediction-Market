@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% from "_ui.html" import avatar_icon %}
+{% from "_employment.html" import employment_card %}
 {% block title %}Profile · MAMS Prediction Market{% endblock %}
 {% block content %}
 <div class="page-head">
@@ -11,6 +12,8 @@
   <a class="btn btn-small btn-ghost" href="{{ url_for('portfolio') }}">← Portfolio</a>
   {% endif %}
 </div>
+
+{% if emp %}{{ employment_card(emp, own=True) }}{% endif %}
 
 {% if custom %}
 <div class="card appearance-card" id="appearance">
