@@ -12,6 +12,7 @@
 {% if items %}
 <div class="bracket-list">
   {% for it in items %}{% set b = it.b %}
+  <div class="bracket-card-wrap">
   <a class="card bracket-card" href="{{ url_for('bracket_page', bid=b.id) }}">
     <div class="bracket-card-top">
       <h2>{{ b.title }}</h2>
@@ -29,8 +30,12 @@
       {% if b.prize1 %}<span>Prizes Ⓜ{{ b.prize1|money }}{% if b.prize2 %} / Ⓜ{{ b.prize2|money }}{% endif %}{% if b.prize3 %} / Ⓜ{{ b.prize3|money }}{% endif %}</span>{% endif %}
       <span>{% if b.entry_fee %}Entry Ⓜ{{ b.entry_fee|money }}{% else %}Free to enter{% endif %}</span>
     </div>
+    {% if it.fav %}<div class="small">Favorite: <b>{{ it.fav.name }}</b> ({{ (it.fav.champ * 100)|round|int }}%){% if it.stage and it.stage not in ('Finished', 'Cancelled') and it.locked %} · {{ it.stage }}{% endif %}</div>
+    {% elif it.champion %}<div class="small">🏆 Champion: <b>{{ it.champion }}</b></div>{% endif %}
     {% if it.entered %}<div class="small up">✓ You're in</div>{% endif %}
   </a>
+  <a class="btn btn-small bk-analytics-link" href="{{ url_for('bracket_analytics_page', bid=b.id) }}">📊 Analytics</a>
+  </div>
   {% endfor %}
 </div>
 {% else %}

@@ -17,6 +17,7 @@
         {% if target.is_admin %}<span class="tag pill">admin</span>{% endif %}
         {% if title_label %}<span class="title-pill tc-{{ title_color }}" title="{{ title_req }}">{{ title_label }}</span>{% endif %}
       </h1>
+      <p class="profile-job">{% if emp.main %}{{ emp.main.emoji }} <b>{{ emp.main.rank.title }}</b> <span class="muted">· {{ emp.main.name }}</span>{% else %}💼 <span class="muted">Unemployed</span>{% endif %}</p>
       <p class="muted small" style="margin: 2px 0 0;">
         {% if rank %}Rank <b>#{{ rank }}</b> of {{ total_players }} · {% endif %}
         Joined {{ target.created_at|when }} · {{ unlocked_count }} achievement{{ '' if unlocked_count == 1 else 's' }} unlocked
@@ -32,6 +33,7 @@
   <div class="kpi hero-kpi"><span>Net worth</span><strong>Ⓜ{{ worth|money }}</strong></div>
   <div class="kpi"><span>Cash</span><strong>Ⓜ{{ target.balance|money }}</strong></div>
   <div class="kpi"><span>In open bets</span><strong>Ⓜ{{ invested|money }}</strong></div>
+  <div class="kpi"><span>Earned from jobs</span><strong>Ⓜ{{ emp.earned|money }}</strong></div>
   <div class="kpi"><span>Credit score</span><strong>{% if target.credit is not none %}<a href="{{ url_for('user_credit', username=target.username) }}">{{ target.credit }}</a>{% else %}—{% endif %}</strong></div>
 </div>
 

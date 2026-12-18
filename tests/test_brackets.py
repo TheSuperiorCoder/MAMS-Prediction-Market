@@ -497,3 +497,34 @@ def test_analytics_sit_right_under_the_status(env):
                                page.index('class="bracket-scroll"'))
     assert status < champs < bracket
     assert page.index('class="bk-leader') < bracket
+
+
+def test_every_matchup_shows_odds_and_every_bracket_links_to_analytics(env):
+    admin = make_user("admin", is_admin=1)
+    alice = make_user("alice")
+    db = appmod.connect()
+    bid = new_bracket(db, admin, teams=("Lions", "Tigers", "Bears", "Wolves"))
+    done = new_bracket(db, admin, teams=("X", "Y"))
+    appmod.save_bracket_picks(db, alice, bid, {0: 0, 1: 1, 2: 0})
+    db.close()
+    login(env, "alice")
+    page = env.get(f"/brackets/{bid}").get_data(as_text=True)
+    # 2 semifinals + the final: every team slot carries a chance, including the final's (not known yet)
+    assert page.count('class="bk-pct') >= 6
+    assert f"/brackets/{bid}/analytics" in page and "Full analytics" in page
+    lst = env.get("/brackets").get_data(as_text=True)
+    assert f"/brackets/{bid}/analytics" in lst and f"/brackets/{done}/analytics" in lst
+    a = env.get(f"/brackets/{bid}/analytics")
+    assert a.status_code == 200
+    text = a.get_data(as_text=True)
+    for h in ("Championship odds", "Champion picks", "Every matchup", "round by round", "Standings"):
+        assert h in text
+    assert "Projected" in text      # the final, before its teams are known
+    # a finished bracket still has analytics
+    db = appmod.connect()
+    lock(db, done)
+    appmod.set_bracket_result(db, done, 0, 1, admin)
+    db.close()
+    t2 = env.get(f"/brackets/{done}/analytics").get_data(as_text=True)
+    assert "Finished" in t2 and "🏆 Y" in t2
+    assert env.get("/brackets/9999/analytics").status_code == 404

@@ -1,10 +1,14 @@
 {% extends "base.html" %}
 {% block title %}{{ br.title }} · Brackets · MAMS Prediction Market{% endblock %}
-{% macro pct(gm, t) -%}
-  {%- set go = an.games.get(gm.id) -%}
-  {%- if go and gm.result is none and t is not none and go.a is defined -%}
-    {%- set p = go.pa if t == go.a else (go.pb if t == go.b else none) -%}
-    {%- if p is not none %}<span class="bk-pct {{ 'fav' if p >= 0.5 }}" title="From the seeds and the brackets' picks">{{ (p * 100)|round|int }}%</span>{% endif -%}
+{% macro pctfmt(x) -%}
+  {%- if x is none or x is not defined %}—{% elif x >= 0.995 %}{{ '100%' if x >= 0.9995 else '>99%' }}{% elif x < 0.005 %}{{ '0%' if x == 0 else '<1%' }}{% else %}{{ (x * 100)|round|int }}%{% endif -%}
+{%- endmacro %}
+{% macro pct(gm, t, o=none) -%}
+  {#- this team's chance of beating the team shown opposite (or, with nobody opposite yet, of winning this game);
+      decided games show the ✓ instead -#}
+  {%- if gm.result is none and t is not none -%}
+    {%- set p = an.h2h(gm.id, t, o) if o is not none and o != t else an.win.get(gm.id, {}).get(t, 0) -%}
+    <span class="bk-pct {{ 'fav' if p >= 0.5 }}" title="Chance to win this game (seeds + brackets' picks)">{{ pctfmt(p) }}</span>
   {%- endif -%}
 {%- endmacro %}
 {% macro mlink(gm) -%}
@@ -17,19 +21,20 @@
   {%- endif -%}
 {%- endmacro %}
 {% macro slot(gm, k, s) -%}
+  {%- set os = gm.slots[1 - k] -%}
   {%- set is_real_winner = gm.result is not none and s.real is not none and gm.result == s.real -%}
   {%- if can_pick -%}
   <label class="bk-team">
     <input type="radio" name="g{{ gm.id }}" data-k="{{ k }}" value="{{ s.team if s.team is not none else '' }}"
       {{ 'checked' if gm.pick is not none and gm.pick == s.team }} {{ 'disabled' if s.team is none }}>
-    <span class="bk-seed">{{ s.seed or '' }}</span><span class="bk-name">{{ s.name or 'TBD' }}</span>{{ pct(gm, s.team) }}
+    <span class="bk-seed">{{ s.seed or '' }}</span><span class="bk-name">{{ s.name or 'TBD' }}</span>{{ pct(gm, s.team, os.team) }}
   </label>
   {%- else -%}
   {# once results are in, show who really played; your pick is marked beside it #}
   {%- set name = s.real_name or s.name -%}
   {%- set team = s.real if s.real is not none else s.team -%}
   <div class="bk-team {{ 'won' if is_real_winner }} {{ 'picked' if gm.pick is not none and gm.pick == team }} {{ 'muted' if s.real is none and gm.result is none and locked and s.name }}">
-    <span class="bk-seed">{{ (team + 1) if team is not none else '' }}</span><span class="bk-name">{{ name or 'TBD' }}</span>{{ pct(gm, team) }}
+    <span class="bk-seed">{{ (team + 1) if team is not none else '' }}</span><span class="bk-name">{{ name or 'TBD' }}</span>{{ pct(gm, team, os.real if os.real is not none else os.team) }}
     {%- if is_admin and gm.id in ready and s.real is not none %}
     <form method="post" action="{{ url_for('bracket_result', bid=br.id) }}" class="bk-admin">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -41,16 +46,17 @@
   </div>
   {%- endif -%}
 {%- endmacro %}
-{% macro pctfmt(x) -%}
-  {%- if x is none or x is not defined %}—{% elif x >= 0.995 %}{{ '100%' if x >= 0.9995 else '>99%' }}{% elif x < 0.005 %}{{ '0%' if x == 0 else '<1%' }}{% else %}{{ (x * 100)|round|int }}%{% endif -%}
-{%- endmacro %}
+
 {% block content %}
 <div class="page-head">
   <div>
     <h1>{{ br.title }}</h1>
     {% if br.description %}<p class="muted">{{ br.description }}</p>{% endif %}
   </div>
-  <a class="btn btn-small btn-ghost" href="{{ url_for('brackets_page') }}">All brackets →</a>
+  <div class="row-actions">
+    <a class="btn bk-analytics-btn" href="{{ url_for('bracket_analytics_page', bid=br.id) }}">📊 Full analytics</a>
+    <a class="btn btn-small btn-ghost" href="{{ url_for('brackets_page') }}">All brackets →</a>
+  </div>
 </div>
 
 <section class="card bracket-status" aria-label="Where the bracket stands">
@@ -99,10 +105,9 @@
     </tbody>
   </table></div>
   {% endmacro %}
-{% if br.status != 'cancelled' %}
 <div class="bk-analytics" id="odds">
   <section class="card bk-champ-card" aria-label="Most likely to win">
-    <div class="card-head"><h2>🏆 Most likely to win</h2><span class="muted small">from the seeds and the brackets' picks</span></div>
+    <div class="card-head"><h2>🏆 Most likely to win</h2><a class="small" href="{{ url_for('bracket_analytics_page', bid=br.id) }}">All analytics →</a></div>
     <div class="bk-champs">
       {% for t in an.teams[:8] %}
       <div class="bk-champ {{ '' if t.alive else 'out' }}">
@@ -135,7 +140,7 @@
     {% else %}<p class="muted">No brackets entered yet.</p>{% endif %}
   </section>
 </div>
-{% endif %}
+
 
 <div class="card bracket-head">
   <div class="bracket-head-stats">

@@ -91,6 +91,9 @@
       {% endif %}
       {% if user %}
         {{ bonus_form() }}
+        <a class="job-chip" href="{{ url_for('jobs_page') }}" title="{{ ('Your job: ' ~ my_job.title ~ ', ' ~ my_job.career) if my_job else 'Get a job: one paid shift a day' }}">
+          <span aria-hidden="true">{{ my_job.emoji if my_job else '💼' }}</span><span class="job-chip-text">{{ my_job.title if my_job else 'Get a job' }}</span>
+        </a>
         <a class="balance" href="{{ url_for('portfolio') }}" title="Your {{ CURRENCY }}" data-balance="{{ user.balance }}">
           <span class="balance-label">Cash</span><span><span class="coin">Ⓜ</span><span data-balance-value>{{ user.balance|money }}</span></span>
         </a>
@@ -153,6 +156,7 @@
       <div>
         <a class="brand" href="{{ url_for('index') }}"><span class="logo" aria-hidden="true">{% with logo_id='foot' %}{% include '_logo.html' %}{% endwith %}</span><span class="brand-text"><b>MAMS Prediction Market</b></span></a>
         <p>Trade on what happens next at Mass Academy.</p>
+        {% if RUNNING_COMMIT %}<p class="muted small build-stamp">Version {{ RUNNING_COMMIT }}</p>{% endif %}
       </div>
       <div>
         <h4>Markets</h4>

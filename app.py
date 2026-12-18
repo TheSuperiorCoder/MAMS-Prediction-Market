@@ -3934,6 +3934,8 @@ def inject_globals():
     return {"csrf_token": csrf_token, "user": g.user, "can_bonus": can_bonus, "has_active_shift": has_active_shift,
             "pending_proposals": pending,
             "stale_code": stale_code_notice() if g.user and g.user["is_admin"] else None,
+            "my_job": current_job(get_db(), g.user["id"]) if g.user else None,
+            "RUNNING_COMMIT": RUNNING_COMMIT,
             "promo": promo, "BLACK_FRIDAY_BONUS": BLACK_FRIDAY_BONUS, "PROMO_MIN_BET": PROMO_MIN_BET,
             "loan_alerts": loan_alerts,
             "SCHOOL_TZ": os.environ.get("TZ", "America/New_York"),
@@ -5040,6 +5042,21 @@ def user_worth_history(db, user_id, current_worth, points=100):
     if not series or series[-1][1] != cw or series[-1][0] != now:
         series.append((now, cw))
     return [{"t": t, "p": [v]} for t, v in series]
+
+
+def current_job(db, user_id):
+    """The player's main job for the header badge: {"title", "emoji", "career"} or None if they've never worked."""
+    best = None
+    for r in db.execute("SELECT career, xp, total_shifts, total_earned FROM user_careers WHERE user_id = ? "
+                        "AND total_shifts > 0", (user_id,)):
+        if r["career"] not in jobs.CAREERS:
+            continue
+        rank, _ = jobs.rank_for_xp(r["career"], int(r["xp"]))
+        key = (rank["rank"], r["total_earned"], r["xp"])
+        if best is None or key > best[0]:
+            best = (key, {"title": rank["title"], "emoji": jobs.CAREERS[r["career"]]["emoji"],
+                          "career": jobs.CAREERS[r["career"]]["name"]})
+    return best[1] if best else None
 
 
 def employment_summary(db, user_id, with_today=False):
@@ -6486,7 +6503,7 @@ def portfolio():
             "max_payout": cents(2.0 * lb["stake"]),
         }
         (active_line_bets if lb["status"] == "open" else settled_line_bets).append(item)
-    return render_template("portfolio.html", active=active, settled=settled, trades=trades, worth=worth,
+    return render_template("portfolio.html", emp=employment_summary(db, g.user["id"], with_today=True), active=active, settled=settled, trades=trades, worth=worth,
                            invested=invested,
                            rows_total=sum(i["value"] for i in active) + sum(
                                (lb["cashout"]["net"] if lb["cashout"] else 0.0) for lb in active_line_bets),
@@ -11974,7 +11991,26 @@ def bracket_analytics(db, br, standings):
             entry[e["id"]] = dict(eo.get(e["id"], {}), max=brackets.max_correct(games, picks, results),
                                   champ=teams[champ] if champ is not None else None,
                                   champ_alive=champ is not None and champ not in out_teams)
-    return {"games": game_odds, "teams": table,
+    # every game, round by round: its teams (or, before they're known, the likeliest ones) with their chances
+    matchups = [{"name": brackets.round_name(r, n_rounds), "games": []} for r in range(n_rounds)]
+    for x in brackets.playable(games):
+        gid = x["id"]
+        a, b_team = brackets.participants(games, gid, results)
+        cands = sorted(odds[gid].items(), key=lambda kv: -kv[1])
+        matchups[x["round"]]["games"].append({
+            "id": gid, "known": a is not None and b_team is not None, "result": results.get(gid),
+            "result_name": teams[results[gid]] if gid in results else None,
+            "teams": [{"team": t, "name": teams[t], "seed": t + 1, "p": p} for t, p in cands[:4] if p > 0.0005],
+            "market": markets.get(gid)})
+    champ_picks = {}
+    for e in standings or []:
+        c = brackets.parse_winners(json.loads(e["picks"])).get(final)
+        if c is not None:
+            champ_picks[c] = champ_picks.get(c, 0) + 1
+    popular = [{"name": teams[t], "seed": t + 1, "n": n, "share": n / max(1, len(standings)),
+                "alive": t not in out_teams} for t, n in sorted(champ_picks.items(), key=lambda kv: (-kv[1], kv[0]))]
+    return {"games": game_odds, "teams": table, "win": odds, "h2h": prob, "matchups": [m for m in matchups if m["games"]],
+            "popular": popular,
             "round_names": [brackets.round_name(r, n_rounds) for r in range(n_rounds)],
             "stage": stage, "decided": len(results), "playable": len(playable_ids),
             "alive": len(teams) - len(out_teams), "upcoming": upcoming, "entry": entry,
@@ -12036,8 +12072,12 @@ def brackets_page():
     mine = set()
     if g.user:
         mine = {r[0] for r in db.execute("SELECT bracket_id FROM bracket_entries WHERE user_id = ?", (g.user["id"],))}
-    items = [{"b": r, "teams": len(json.loads(r["teams"])), "locked": bracket_locked(r), "entered": r["id"] in mine}
-             for r in rows]
+    items = []
+    for r in rows:
+        an = bracket_analytics(db, r, [])
+        items.append({"b": r, "teams": len(json.loads(r["teams"])), "locked": bracket_locked(r),
+                      "entered": r["id"] in mine, "fav": an["favorite"], "stage": an["stage"],
+                      "champion": an["champion"]})
     return render_template("brackets.html", items=items,
                            locks_default=(datetime.now() + timedelta(days=3)).strftime("%Y-%m-%dT%H:%M"))
 
@@ -12105,6 +12145,20 @@ def bracket_page(bid):
                  if is_admin and br["status"] == "open" else set(),
         playable=len(brackets.playable(games)), decided=len(results),
         prizes=[br["prize1"], br["prize2"], br["prize3"]], an=bracket_analytics(db, br, standings))
+
+
+@app.get("/brackets/<int:bid>/analytics")
+def bracket_analytics_page(bid):
+    db = get_db()
+    br = db.execute("SELECT * FROM brackets WHERE id = ?", (bid,)).fetchone()
+    if br is None:
+        abort(404)
+    standings = bracket_standings(db, bid)
+    mine = None
+    if g.user:
+        mine = next((e for e in standings if e["user_id"] == g.user["id"]), None)
+    return render_template("bracket_analytics.html", br=br, teams=json.loads(br["teams"]), locked=bracket_locked(br),
+                           standings=standings, mine=mine, an=bracket_analytics(db, br, standings))
 
 
 @app.post("/brackets/<int:bid>/picks")

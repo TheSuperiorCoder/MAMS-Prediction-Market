@@ -1,0 +1,121 @@
+{% extends "base.html" %}
+{% block title %}Analytics · {{ br.title }} · MAMS Prediction Market{% endblock %}
+{% macro pctfmt(x) -%}
+  {%- if x is none or x is not defined %}—{% elif x >= 0.995 %}{{ '100%' if x >= 0.9995 else '>99%' }}{% elif x < 0.005 %}{{ '0%' if x == 0 else '<1%' }}{% else %}{{ (x * 100)|round|int }}%{% endif -%}
+{%- endmacro %}
+{% block content %}
+<nav class="crumbs" aria-label="Breadcrumb">
+  <a href="{{ url_for('brackets_page') }}">Brackets</a><span class="sep">›</span>
+  <a href="{{ url_for('bracket_page', bid=br.id) }}">{{ br.title }}</a><span class="sep">›</span><span>Analytics</span>
+</nav>
+<div class="page-head">
+  <div>
+    <h1>📊 {{ br.title }}: analytics</h1>
+    <p class="muted">Win chances blend the seeds with how many brackets picked each team to win each game. Results so far count as certain.</p>
+  </div>
+  <a class="btn" href="{{ url_for('bracket_page', bid=br.id) }}">← Back to the bracket</a>
+</div>
+
+<section class="card bracket-status">
+  <div class="bks-top">
+    <div class="bks-stage"><span class="muted small">Status</span><b>
+      {% if an.stage == 'Finished' %}Finished{% if an.champion %} · 🏆 {{ an.champion }}{% endif %}
+      {%- elif an.stage == 'Cancelled' %}Cancelled
+      {%- elif not locked %}Open for picks · locks {{ br.locks_at|until }}
+      {%- else %}{{ an.stage }} in progress{% endif %}</b></div>
+    <div><span class="muted small">Games decided</span><b>{{ an.decided }} / {{ an.playable }}</b></div>
+    <div><span class="muted small">Teams still alive</span><b>{{ an.alive }} / {{ teams|length }}</b></div>
+    <div><span class="muted small">Brackets entered</span><b>{{ standings|length }}</b></div>
+    {% if an.favorite %}<div><span class="muted small">Favorite</span><b>{{ an.favorite.name }} · {{ pctfmt(an.favorite.champ) }}</b></div>{% endif %}
+  </div>
+  <div class="bks-bar"><span style="width: {{ (100 * an.decided / an.playable) if an.playable else 0 }}%"></span></div>
+</section>
+
+<div class="bk-analytics">
+  <section class="card">
+    <h2>🏆 Championship odds</h2>
+    <div class="bk-champs">
+      {% for t in an.teams %}
+      <div class="bk-champ {{ '' if t.alive else 'out' }}">
+        <span class="bk-seed">{{ t.seed }}</span>
+        <span class="bk-champ-name">{% if t.alive %}{{ t.name }}{% else %}<s>{{ t.name }}</s>{% endif %}</span>
+        <span class="bk-champ-bar"><span style="width: {{ (t.champ / an.teams[0].champ * 100) if an.teams[0].champ else 0 }}%"></span></span>
+        <b class="bk-champ-pct">{{ pctfmt(t.champ) }}</b>
+      </div>
+      {% endfor %}
+    </div>
+  </section>
+  <section class="card">
+    <h2>🗳️ Champion picks</h2>
+    {% if an.popular %}
+    <div class="bk-champs">
+      {% for p in an.popular %}
+      <div class="bk-champ {{ '' if p.alive else 'out' }}">
+        <span class="bk-seed">{{ p.seed }}</span>
+        <span class="bk-champ-name">{% if p.alive %}{{ p.name }}{% else %}<s>{{ p.name }}</s>{% endif %}</span>
+        <span class="bk-champ-bar"><span style="width: {{ p.share * 100 }}%"></span></span>
+        <b class="bk-champ-pct">{{ p.n }}</b>
+      </div>
+      {% endfor %}
+    </div>
+    <p class="muted small">How many brackets picked each team to win it all.</p>
+    {% else %}<p class="muted">No brackets have picked a champion yet.</p>{% endif %}
+  </section>
+</div>
+
+<section class="card">
+  <h2>⚔️ Every matchup</h2>
+  <p class="muted small">Each game's teams and their chance of winning it. Where the teams aren't known yet, the likeliest ones are shown.</p>
+  {% for rnd in an.matchups %}
+  <h3 class="bks-h">{{ rnd.name }}</h3>
+  <div class="bks-next">
+    {% for m in rnd.games %}
+    <div class="bks-match">
+      <div class="bks-match-top"><span class="muted small">{% if m.result is not none %}Final{% elif m.known %}Matchup set{% else %}Projected{% endif %}</span>
+        {% if m.market %}<a class="small" href="{{ url_for('market', mid=m.market.id) }}">{{ 'Market' if m.market.status != 'open' else 'Bet →' }}</a>{% endif %}</div>
+      {% for t in m.teams %}
+      <div class="bks-row"><span>{{ t.seed }} {{ t.name }}{% if m.result == t.team %} ✓{% endif %}</span><b>{{ pctfmt(t.p) }}</b></div>
+      <div class="bks-odds bks-odds-solo"><span style="width: {{ t.p * 100 }}%"></span></div>
+      {% endfor %}
+    </div>
+    {% endfor %}
+  </div>
+  {% endfor %}
+</section>
+
+<section class="card">
+  <h2>📋 Each team, round by round</h2>
+  <div class="table-scroll"><table class="table bk-odds-table">
+    <thead><tr><th>Team</th>{% for rn in an.round_names %}<th class="num">{{ 'Champion' if loop.last else rn }}</th>{% endfor %}</tr></thead>
+    <tbody>
+    {% for t in an.teams %}
+      <tr class="{{ '' if t.alive else 'muted' }}"><td><span class="bk-seed">{{ t.seed }}</span> {% if t.alive %}{{ t.name }}{% else %}<s>{{ t.name }}</s>{% endif %}</td>
+        {% for p in t.rounds %}<td class="num">{{ pctfmt(p) }}</td>{% endfor %}</tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+</section>
+
+<section class="card">
+  <h2>📈 Standings &amp; chances</h2>
+  {% if standings %}
+  {% set show_odds = locked and br.status == 'open' %}
+  <div class="table-scroll"><table class="table">
+    <thead><tr><th>#</th><th>Player</th><th class="num">Correct</th><th class="num">Points</th>
+      {% if locked %}<th class="num">Max</th><th>Champion pick</th>{% endif %}
+      {% if show_odds %}<th class="num">Win</th><th class="num">Top 3</th>{% endif %}
+      <th class="num">Earned</th></tr></thead>
+    <tbody>
+    {% for e in standings %}{% set ea = an.entry.get(e.id, {}) %}
+      <tr {% if mine and e.id == mine.id %}class="me"{% endif %}>
+        <td>{{ loop.index }}</td><td>{{ e.username }}</td><td class="num">{{ e.correct }}</td><td class="num">{{ e.points }}</td>
+        {% if locked %}<td class="num">{{ ea.max }}</td><td>{% if ea.champ %}{% if ea.champ_alive %}{{ ea.champ }}{% else %}<s>{{ ea.champ }}</s>{% endif %}{% else %}—{% endif %}</td>{% endif %}
+        {% if show_odds %}<td class="num"><b>{{ pctfmt(ea.first) }}</b></td><td class="num">{{ pctfmt(ea.top3) }}</td>{% endif %}
+        <td class="num">Ⓜ{{ e.earned|money }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+  {% if not locked %}<p class="muted small">Picks (and each bracket's chances) are hidden until the bracket locks.</p>{% endif %}
+  {% else %}<p class="muted">No brackets entered yet.</p>{% endif %}
+</section>
+{% endblock %}

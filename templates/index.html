@@ -54,6 +54,7 @@
     {% else %}
       <a class="btn btn-ghost" href="{{ url_for('bracket_page', bid=fb.id) }}">See the standings</a>
     {% endif %}
+    <a class="btn btn-small" href="{{ url_for('bracket_analytics_page', bid=fb.id) }}">📊 Analytics &amp; win odds</a>
     {% if bracket.more %}<a class="small" href="{{ url_for('brackets_page') }}">{{ bracket.more }} more bracket{{ '' if bracket.more == 1 else 's' }} →</a>{% endif %}
   </div>
 </section>

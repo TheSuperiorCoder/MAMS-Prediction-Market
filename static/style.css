@@ -1766,3 +1766,17 @@ tr.me td { background: color-mix(in srgb, var(--brand) 8%, transparent); }
 .bk-leader-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
 .bk-leader-score, .bk-leader-win { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .stale-code-banner { background: color-mix(in srgb, var(--no) 18%, var(--surface)); }
+.bk-pct { margin-left: auto; padding: 1px 7px; border-radius: 99px; background: var(--surface-2); font-size: .78rem; font-weight: 700; color: var(--ink); }
+.bk-pct.fav { background: var(--yes-tint); color: var(--yes-strong); }
+.bk-analytics-btn { white-space: nowrap; }
+.bks-odds-solo { margin-bottom: 4px; background: var(--surface-2); }
+.bracket-card-wrap { display: flex; flex-direction: column; gap: 6px; }
+.bracket-card-wrap .bk-analytics-link { align-self: flex-start; }
+/* the player's job, shown in the top bar on every page */
+.job-chip { display: inline-flex; align-items: center; gap: 6px; padding: 5px 11px; border-radius: 99px; font-weight: 700; font-size: .85rem;
+  text-decoration: none; color: var(--ink); white-space: nowrap;
+  background: color-mix(in srgb, var(--brand) 14%, var(--surface)); border: 1px solid color-mix(in srgb, var(--brand) 40%, var(--line)); }
+.job-chip:hover { border-color: var(--brand); }
+.profile-job { margin: 2px 0 0; font-size: 1rem; }
+.build-stamp { margin-top: 6px; }
+@media (max-width: 640px) { .job-chip-text { max-width: 9em; overflow: hidden; text-overflow: ellipsis; } }

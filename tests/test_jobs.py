@@ -296,3 +296,19 @@ def test_admins_are_told_when_the_server_runs_older_code_than_the_files(env, mon
     page = env.get("/").get_data(as_text=True)
     if appmod.git_commit():  # only when the tests run from a git checkout
         assert "still running old code" in page and "0000000" in page
+
+
+def test_job_badge_in_the_top_bar_and_on_profile_and_portfolio(env):
+    uid = make_user("worker")
+    login(env, "worker")
+    assert "Get a job" in env.get("/").get_data(as_text=True)
+    db = appmod.connect()
+    db.execute("INSERT INTO user_careers (user_id, career, xp, total_shifts, total_earned, updated_at) "
+               "VALUES (?, 'swe', 8, 4, 650, ?)", (uid, appmod.now_str()))
+    db.commit()
+    db.close()
+    home = env.get("/").get_data(as_text=True)
+    assert 'class="job-chip"' in home and "L5 Senior SWE" in home
+    assert "Employment" in env.get("/portfolio").get_data(as_text=True)
+    prof = env.get("/u/worker").get_data(as_text=True)
+    assert 'class="profile-job"' in prof and "Earned from jobs" in prof
